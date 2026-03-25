@@ -11,6 +11,28 @@ import { useAuth } from "./AuthContext";
 
 const ChatContext = createContext(null);
 
+// ── Helper: format any date to HH:MM (24h) ──────────────────────────────────
+function fmt24(date) {
+  return new Date(date).toLocaleTimeString("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+export function formatConversationDate(ts) {
+  if (!ts) return "";
+  const date = new Date(ts);
+  const now = new Date();
+  const diffMs = now - date;
+  const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Yesterday";
+  if (diffDays < 7) return `${diffDays} days ago`;
+  return date.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+}
+
 export function ChatProvider({ children }) {
   const { user } = useAuth();
 
@@ -22,7 +44,7 @@ export function ChatProvider({ children }) {
   const [hasStartedChat, setHasStartedChat] = useState(false);
   const [deletingIds, setDeletingIds] = useState(new Set());
 
-  // ── KEY FIX: reset ALL chat state whenever the user changes (login/logout) ──
+  // Reset ALL chat state whenever the user changes (login/logout)
   useEffect(() => {
     setMessages([]);
     setConversationId(null);
@@ -59,10 +81,8 @@ export function ChatProvider({ children }) {
         id: `hist-${convId}-${i}`,
         type: m.role === "user" ? "user" : "ai",
         content: m.content,
-        timestamp: new Date(m.timestamp).toLocaleTimeString("en-US", {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
+        // ✅ Use the server's actual timestamp, formatted as 24h
+        timestamp: fmt24(m.timestamp),
       }));
       setMessages(loaded);
       setConversationId(convId);
@@ -84,10 +104,8 @@ export function ChatProvider({ children }) {
         content: files.length
           ? `${text}\n\n📎 Files: ${files.map((f) => f.name).join(", ")}`
           : text,
-        timestamp: new Date().toLocaleTimeString("en-US", {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
+        // ✅ 24h format
+        timestamp: fmt24(new Date()),
       };
 
       setMessages((prev) => [...prev, userMsg]);
@@ -117,10 +135,8 @@ export function ChatProvider({ children }) {
           id: `ai-${Date.now()}`,
           type: "ai",
           content: responseText,
-          timestamp: new Date().toLocaleTimeString("en-US", {
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
+          // ✅ 24h format
+          timestamp: fmt24(new Date()),
           file: data.file || null,
         };
 
@@ -133,10 +149,8 @@ export function ChatProvider({ children }) {
             id: `err-${Date.now()}`,
             type: "error",
             content: `❌ ${err.message}`,
-            timestamp: new Date().toLocaleTimeString("en-US", {
-              hour: "2-digit",
-              minute: "2-digit",
-            }),
+            // ✅ 24h format
+            timestamp: fmt24(new Date()),
           },
         ]);
       } finally {
@@ -153,27 +167,26 @@ export function ChatProvider({ children }) {
     let filesToResend;
 
     if (specificMessage && specificMessage.type === "user") {
-      textToResend = specificMessage.originalText !== undefined ? specificMessage.originalText : specificMessage.content;
+      textToResend = specificMessage.originalText !== undefined
+        ? specificMessage.originalText
+        : specificMessage.content;
       filesToResend = specificMessage.originalFiles || [];
-      // Do not slice the history if retrying an older message, just append to bottom
       setTimeout(() => send(textToResend, filesToResend), 0);
       return;
     }
 
-    // Default behavior: Find the last user message
     const lastUserMsgIndex = [...messages].reverse().findIndex(m => m.type === "user");
     if (lastUserMsgIndex === -1) return;
 
     const actualIndex = messages.length - 1 - lastUserMsgIndex;
     const lastUserMsg = messages[actualIndex];
 
-    textToResend = lastUserMsg.originalText !== undefined ? lastUserMsg.originalText : lastUserMsg.content;
+    textToResend = lastUserMsg.originalText !== undefined
+      ? lastUserMsg.originalText
+      : lastUserMsg.content;
     filesToResend = lastUserMsg.originalFiles || [];
 
-    // Remove the last user message and any subsequent errors/AI messages
     setMessages(prev => prev.slice(0, actualIndex));
-
-    // Defer the send call so it picks up the state update
     setTimeout(() => send(textToResend, filesToResend), 0);
   }, [isLoading, messages, send]);
 

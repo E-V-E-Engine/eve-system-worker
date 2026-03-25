@@ -10,8 +10,8 @@
 //   VITE_API_URL=https://your-production-api.com
 //
 // Falls back to http://localhost:8000 so nothing breaks if the env var is missing.
-
-const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
+console.log("API_BASE is:", import.meta.env.VITE_API_URL);
+const API_BASE = import.meta.env.VITE_API_URL || "http://parvathy.local:8000";
 
 export async function apiFetch(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
