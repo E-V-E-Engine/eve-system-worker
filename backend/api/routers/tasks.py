@@ -15,6 +15,7 @@ from typing import Optional, List
 import httpx
 import uuid
 import os
+import json
 import asyncio
 from fastapi.concurrency import run_in_threadpool
 
@@ -29,6 +30,7 @@ from core.database import (
     get_active_master,
     get_all_masters,
     set_active_master,
+    store_message,
 )
 from core.config import INTERNAL_API_KEY
 
@@ -159,7 +161,6 @@ async def send_message(
                         ("files", (f.filename, content, f.content_type or "application/octet-stream"))
                     )
 
-            # master_urls already fetched above — reuse (no second DB query)
             last_error = None
 
             for master_url in master_urls:
@@ -224,15 +225,23 @@ async def send_message(
                 "Make sure start_system.py has been run."
             ),
         )
-    finally:
-        pass
+
+    # ✅ Save the assistant message with file_data so it survives reload
+    if ai_response:
+        file_data_json = json.dumps(extra_file) if extra_file else None
+        await run_in_threadpool(
+            store_message,
+            conversation_id,
+            "assistant",
+            ai_response,
+            file_data_json,
+        )
 
     payload = {"response": ai_response, "conversation_id": conversation_id}
     if extra_file:
         payload["file"] = extra_file
 
     return JSONResponse(payload)
-
 
 
 # ─── Fetch conversation history  ────────────────────────────────
@@ -279,7 +288,6 @@ def get_history(
         conn.close()
 
     # Python-level guard: skip consecutive same-role duplicates
-    # (handles edge case where content differs by whitespace only)
     deduped = []
     last_role = None
     last_content = None
@@ -287,18 +295,20 @@ def get_history(
         normalized = (row["content"] or "").strip()
         if row["role"] == last_role and normalized == last_content:
             continue
-            
-        # Parse file_data string back to dict for the frontend
+
+        # Parse file_data JSON string back to dict for the frontend
         file_data_str = row.get("file_data")
         if file_data_str:
             try:
                 row["file"] = json.loads(file_data_str)
             except Exception:
                 row["file"] = None
-                
+        else:
+            row["file"] = None
+
         # Remove raw text column to keep response clean
         row.pop("file_data", None)
-        
+
         deduped.append(row)
         last_role = row["role"]
         last_content = normalized

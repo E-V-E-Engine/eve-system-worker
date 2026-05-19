@@ -438,7 +438,7 @@
 
 .copy-btn,
 .feedback-trigger-btn,
-.retry-trigger-btn {
+.retry-trigger-btn, .resend-btn {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -456,14 +456,15 @@
 
 .copy-btn:hover,
 .feedback-trigger-btn:hover,
-.retry-trigger-btn:hover {
+.retry-trigger-btn:hover,
+.resend-btn {
   background: rgba(255, 20, 165, 0.15);
   border-color: rgba(255, 20, 165, 0.35);
   color: var(--pink);
   transform: scale(1.08);
 }
 
-.retry-trigger-btn {
+.retry-trigger-btn:hover, .resend-btn {
   background: rgba(255, 20, 165, 0.15);
   border-color: rgba(255, 20, 165, 0.35);
   color: var(--pink);

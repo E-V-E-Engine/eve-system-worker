@@ -1,0 +1,17 @@
+
+
+services:
+  doc-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    container_name: eve-doc-worker
+    restart: always
+    env_file:
+      - ./backend/.env
+    environment:
+      - OLLAMA_HOST=http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "5002:5002"

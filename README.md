@@ -4,16 +4,10 @@
 
 ## Architecture
 
-```
-React Frontend (5173)  →  FastAPI Backend (8000)  →  Master Controller (8001) ACTIVE
-                              ↑ smart discovery         Master Controller (8002) STANDBY
-                              ↑ from DB                       ↓  (auto-failover)
-                                     ┌─────────────────────────┼─────────────────────┐
-                                     ↓                         ↓                     ↓
-                             Coding Worker            Doc Worker           Analysis Worker
-                               (5001)                  (5002)                (5003)
-                           kimi-k2.5:cloud         gemma3:27b-cloud        qwen3-next
-```
+<img src="./frontend/public/sysarc.png" height="400px" width="50
+0px">
+
+
 
 - **FastAPI Backend** — Auth, routing, user management, smart master discovery (Port 8000)
 - **Master Controller** — AI task planning, context memory, worker coordination (Port 8001 active, 8002 standby)
@@ -68,7 +62,15 @@ pip install -r requirements.txt
 uvicorn main:app --reload
 ```
 
-> **Note:** The backend `main.py` automatically launches the Master Controller and all workers in the background. If you reload Uvicorn, it automatically restarts the workers too. No need to run `start_system.py` separately.
+## Using Docker:
+```bash
+   docker compose -f docker-compose.worker.yml build
+   docker compose -f docker-compose.worker.yml up -d
+   docker ps
+```
+
+
+
 
 ### LAN Deployment (Multi-Device)
 

@@ -10,7 +10,7 @@ export const updateProfile = (data) =>
   });
 
 export const uploadAvatar = async (file) => {
-  const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
+  const API_BASE = import.meta.env.VITE_API_URL || "http://parvathy.local:8000";
   const formData = new FormData();
   formData.append("file", file);
 

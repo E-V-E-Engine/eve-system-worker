@@ -227,15 +227,16 @@ time.sleep(3)
 # ─────────────────────────────────────────────────────────────
 print("\n2 Starting Workers...")
 
-workers = [
+"""workers = [
     ("Coding Worker",        "workers/coding_worker.py"),
     ("Documentation Worker", "workers/doc_worker.py"),
     ("Analysis Worker",      "workers/analysis_worker.py"),
 ]
+"""
 
 worker_processes = []
 
-for name, rel in workers:
+"""for name, rel in workers:
 
     script = ROOT_DIR / rel
 
@@ -262,10 +263,10 @@ for name, rel in workers:
         daemon=True,
     ).start()
 
-    time.sleep(4)
+    time.sleep(4)"""
 
-def worker_watcher():
-    """Background thread to auto-restart crashed workers"""
+"""def worker_watcher():
+    
     while True:
         time.sleep(5)
         for w in worker_processes:
@@ -287,7 +288,7 @@ def worker_watcher():
                 w["process"] = new_p
                 print(f"   🔄 Restarted {w['name']} (new PID: {new_p.pid})")
 
-threading.Thread(target=worker_watcher, daemon=True).start()
+threading.Thread(target=worker_watcher, daemon=True).start()"""
 
 
 # ─────────────────────────────────────────────────────────────

@@ -81,8 +81,9 @@ export function ChatProvider({ children }) {
         id: `hist-${convId}-${i}`,
         type: m.role === "user" ? "user" : "ai",
         content: m.content,
-        // ✅ Use the server's actual timestamp, formatted as 24h
         timestamp: fmt24(m.timestamp),
+        // ✅ Restore file so the download button reappears after reload
+        file: m.file || null,
       }));
       setMessages(loaded);
       setConversationId(convId);
@@ -104,7 +105,6 @@ export function ChatProvider({ children }) {
         content: files.length
           ? `${text}\n\n📎 Files: ${files.map((f) => f.name).join(", ")}`
           : text,
-        // ✅ 24h format
         timestamp: fmt24(new Date()),
       };
 
@@ -135,7 +135,6 @@ export function ChatProvider({ children }) {
           id: `ai-${Date.now()}`,
           type: "ai",
           content: responseText,
-          // ✅ 24h format
           timestamp: fmt24(new Date()),
           file: data.file || null,
         };
@@ -149,7 +148,6 @@ export function ChatProvider({ children }) {
             id: `err-${Date.now()}`,
             type: "error",
             content: `❌ ${err.message}`,
-            // ✅ 24h format
             timestamp: fmt24(new Date()),
           },
         ]);
