@@ -1,0 +1,41 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: eve_ci
+      POSTGRES_PASSWORD: ${CI_DB_PASSWORD:?}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "eve_ci"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  master:
+    build:
+      context: .ci-master
+      dockerfile: backend/Dockerfile
+    volumes:
+      - ./.ci-master/backend:/app/backend
+    environment:
+      ENV: development
+      DEV_DB_HOST: db
+      DEV_DB_NAME: eve_ci
+      DEV_DB_USER: postgres
+      DEV_DB_PASSWORD: ${CI_DB_PASSWORD:?}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:?}
+      SECRET_KEY: ${CI_SESSION_SECRET:?}
+      GROQ_API_KEY: unused-ci-placeholder
+      MASTER_ADVERTISE_HOST: master
+      EVE_ROLE: master
+    depends_on:
+      db:
+        condition: service_healthy
+    ports: ["127.0.0.1:8001:8001"]
+  doc-worker:
+    environment:
+      WORKER_HOST: doc-worker
+  coding-worker:
+    environment:
+      WORKER_HOST: coding-worker
+  analysis-worker:
+    environment:
+      WORKER_HOST: analysis-worker

@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 from fastapi import APIRouter, HTTPException, Request, Response, Depends
 from core.database import get_connection
 from core.security import hash_password, verify_password, create_access_token
@@ -17,6 +19,66 @@ _COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 # Change this in one place if you ever rename the role.
 ADMIN_ROLE = "admin"
 
+class _RateLimiter:
+    """Simple sliding-window rate limiter keyed by client IP."""
+    def __init__(self, max_calls: int = 10, window_seconds: int = 60):
+        self.max_calls = max_calls
+        self.window = window_seconds
+        self._calls: dict = {}   # ip -> [timestamp, ...]
+        self._lock = threading.Lock()
+
+    def is_allowed(self, ip: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            self._calls = {
+                key: attempts for key, attempts in self._calls.items()
+                if now - attempts[-1] < self.window
+            }
+            timestamps = self._calls.get(ip, [])
+            # Keep only timestamps within the current window
+            timestamps = [t for t in timestamps if now - t < self.window]
+            if len(timestamps) >= self.max_calls:
+                self._calls[ip] = timestamps
+                return False
+            timestamps.append(now)
+            self._calls[ip] = timestamps
+            return True
+
+_login_limiter = _RateLimiter(max_calls=10, window_seconds=60)
+
+class _AccountLockout:
+    """Tracks failed login attempts to lock out an account."""
+    def __init__(self, max_failures: int = 5, lockout_seconds: int = 300): # 5 attempts in 5 minutes
+        self.max_failures = max_failures
+        self.lockout_seconds = lockout_seconds
+        self._failures: dict = {}  # email -> [timestamp, ...]
+        self._lock = threading.Lock()
+
+    def is_locked_out(self, email: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            self._failures = {
+                key: attempts for key, attempts in self._failures.items()
+                if now - attempts[-1] < self.lockout_seconds
+            }
+            timestamps = self._failures.get(email, [])
+            return sum(now - t < self.lockout_seconds for t in timestamps) >= self.max_failures
+
+    def record_failure(self, email: str):
+        now = time.monotonic()
+        with self._lock:
+            timestamps = self._failures.get(email, [])
+            timestamps = [t for t in timestamps if now - t < self.lockout_seconds]
+            timestamps.append(now)
+            self._failures[email] = timestamps
+
+    def clear_failures(self, email: str):
+        with self._lock:
+            if email in self._failures:
+                del self._failures[email]
+
+_account_lockout = _AccountLockout(max_failures=5, lockout_seconds=300)
+
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
@@ -34,9 +96,12 @@ def register(
     request: Request,
     response: Response
 ):
+    client_ip = request.client.host if request.client else "unknown"
+    if not _login_limiter.is_allowed(client_ip):
+        raise HTTPException(status_code=429, detail="Too many registration attempts. Try again in a minute.")
+
     con = get_connection()
     cur = con.cursor()
-    client_ip = request.client.host
 
     try:
         # Check if user exists
@@ -111,9 +176,15 @@ def login(
     request: Request,
     response: Response
 ):
+    client_ip = request.client.host if request.client else "unknown"
+    email_lower = data.email.lower()
+    if not _login_limiter.is_allowed(client_ip):
+        raise HTTPException(status_code=429, detail="Too many login attempts. Try again in a minute.")
+    if _account_lockout.is_locked_out(email_lower):
+        raise HTTPException(status_code=423, detail="Account temporarily locked. Try again in five minutes.")
+
     con = get_connection()
     cur = con.cursor()
-    client_ip = request.client.host
 
     try:
         cur.execute(
@@ -129,6 +200,7 @@ def login(
                     (row['user_id'], "failed", client_ip)
                 )
                 con.commit()
+            _account_lockout.record_failure(email_lower)
             raise HTTPException(status_code=401, detail="Invalid credentials")
 
         user_id = row['user_id']
@@ -142,6 +214,7 @@ def login(
 
         con.commit()
 
+        _account_lockout.clear_failures(email_lower)
         token = create_access_token({"sub": str(user_id)})
 
         response.set_cookie(

@@ -45,7 +45,8 @@ class MasterState:
         self.is_active = False
         self.last_heartbeat = None
 
-        register_master(master_id, host, port)
+        if not register_master(master_id, host, port):
+            raise RuntimeError("Master registration failed")
         self.send_heartbeat()  # Immediate heartbeat to avoid startup timeout
         print(f"🎯 Master {master_id} initialized and registered ({host}:{port})")
 

@@ -194,11 +194,9 @@
   padding: 9px 18px;
   border-radius: 9999px;
   background:
-    radial-gradient(
-      circle at 0% 50%,
+    radial-gradient(circle at 0% 50%,
       rgba(236, 72, 153, 0.5) 0%,
-      var(--bg-base) 60%
-    ),
+      var(--bg-base) 60%),
     var(--bg-deep);
   color: rgba(255, 255, 255, 0.75);
   cursor: pointer;
@@ -376,11 +374,9 @@
 }
 
 .user-message .message-bubble {
-  background: linear-gradient(
-    135deg,
-    rgba(255, 20, 165, 0.2),
-    rgba(139, 92, 246, 0.2)
-  );
+  background: linear-gradient(135deg,
+      rgba(255, 20, 165, 0.2),
+      rgba(139, 92, 246, 0.2));
   border: 1px solid rgba(255, 20, 165, 0.35);
   color: white;
 }
@@ -438,7 +434,7 @@
 
 .copy-btn,
 .feedback-trigger-btn,
-.retry-trigger-btn, .resend-btn {
+.retry-trigger-btn {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -455,21 +451,13 @@
 }
 
 .copy-btn:hover,
-.feedback-trigger-btn:hover,
-.retry-trigger-btn:hover,
-.resend-btn {
+.feedback-trigger-btn:hover {
   background: rgba(255, 20, 165, 0.15);
   border-color: rgba(255, 20, 165, 0.35);
   color: var(--pink);
   transform: scale(1.08);
 }
 
-.retry-trigger-btn:hover, .resend-btn {
-  background: rgba(255, 20, 165, 0.15);
-  border-color: rgba(255, 20, 165, 0.35);
-  color: var(--pink);
-  transform: scale(1.08);
-}
 /* =====================================================================
    MESSAGES — MARKDOWN RENDERING
    ===================================================================== */
@@ -634,9 +622,7 @@
   border: 1px solid rgba(255, 20, 165, 0.25);
   display: block;
   cursor: zoom-in;
-  transition:
-    transform 0.2s ease,
-    border-color 0.2s ease;
+  transition: transform 0.2s ease, border-color 0.2s ease;
 }
 
 .generated-image:hover {
@@ -665,9 +651,7 @@
   object-fit: contain;
   border-radius: 16px;
   border: 1px solid rgba(255, 20, 165, 0.3);
-  box-shadow:
-    0 10px 40px rgba(0, 0, 0, 0.5),
-    0 0 40px rgba(255, 20, 165, 0.1);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5), 0 0 40px rgba(255, 20, 165, 0.1);
   animation: popIn 0.3s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -763,11 +747,7 @@
   justify-content: center;
   width: 44px;
   height: 44px;
-  background: linear-gradient(
-    135deg,
-    rgba(255, 20, 165, 0.15),
-    rgba(139, 92, 246, 0.15)
-  );
+  background: linear-gradient(135deg, rgba(255, 20, 165, 0.15), rgba(139, 92, 246, 0.15));
   border-radius: 8px;
   color: var(--pink);
   flex-shrink: 0;
@@ -781,7 +761,7 @@
 }
 
 .file-attachment-name {
-  font-family: "Manrope", sans-serif;
+  font-family: 'Manrope', sans-serif;
   font-size: 14px;
   font-weight: 600;
   color: rgba(255, 255, 255, 0.9);
@@ -791,7 +771,7 @@
 }
 
 .file-attachment-sub {
-  font-family: "Manrope", sans-serif;
+  font-family: 'Manrope', sans-serif;
   font-size: 11px;
   color: rgba(255, 255, 255, 0.45);
   margin-top: 2px;
@@ -829,7 +809,7 @@
 }
 
 .thinking-text {
-  font-family: "Unbounded", sans-serif;
+  font-family: 'Unbounded', sans-serif;
   font-size: 13px;
   font-weight: 500;
   color: rgba(255, 255, 255, 0.8);
@@ -853,9 +833,65 @@
   }
 }
 
+
 /* =====================================================================
    INPUT BAR — FIXED AT BOTTOM
    ===================================================================== */
+
+.task-progress {
+  max-width: var(--max-w);
+  margin: 0 auto 10px;
+  background: #081c32;
+  color: #eef6ff;
+  border: 1px solid #29455f;
+  border-radius: 14px;
+  font-size: 14px;
+  max-height: 28vh;
+  overflow: auto;
+}
+
+.task-summary, .task-stop {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.task-summary {
+  position: sticky;
+  top: 0;
+  background: #081c32;
+  padding: 8px 14px;
+}
+
+.task-stop {
+  margin-left: auto;
+  padding: 7px 12px;
+  border: 1px solid #ad4778;
+  border-radius: 9px;
+  color: #ffacd4;
+  background: #331b33;
+  cursor: pointer;
+}
+
+.task-stop:hover { background: #542342; }
+.task-stop:disabled { opacity: .6; cursor: wait; }
+.task-stop span { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
+
+.task-step {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr auto;
+  gap: 10px;
+  padding: 9px 14px;
+  border-top: 1px solid #223c54;
+  overflow-wrap: anywhere;
+}
+
+.task-step span:first-child, .task-step [data-state] { text-transform: capitalize; }
+.task-step [data-state] { color: #adbed1; }
+.task-step [data-state="running"] { color: #74d9ff; }
+.task-step [data-state="completed"] { color: #79e5ba; }
+.task-step [data-state="failed"] { color: #ffa6ae; }
+.dashboard-container:has(.task-progress) .messages-container { padding-bottom: calc(28vh + 160px); }
 
 .dashboard-container .input-area {
   position: fixed;
@@ -863,11 +899,9 @@
   left: 0;
   right: 0;
   padding: 12px 16px 16px;
-  background: linear-gradient(
-    to top,
-    rgba(0, 10, 24, 1) 75%,
-    rgba(0, 10, 24, 0.7)
-  );
+  background: linear-gradient(to top,
+      rgba(0, 10, 24, 1) 75%,
+      rgba(0, 10, 24, 0.7));
   -webkit-backdrop-filter: blur(24px);
   backdrop-filter: blur(24px);
 
@@ -1280,11 +1314,9 @@
   padding: 10px 14px;
   margin-bottom: 14px;
   background:
-    radial-gradient(
-      circle at 0% 90%,
+    radial-gradient(circle at 0% 90%,
       rgba(236, 72, 153, 0.5) 0%,
-      rgba(2, 6, 23, 0) 60%
-    ),
+      rgba(2, 6, 23, 0) 60%),
     var(--bg-deep);
   border: 1px solid rgba(255, 20, 165, 0.3);
   border-radius: var(--radius-md);
@@ -1310,11 +1342,9 @@
 
 .new-chat-btn:hover {
   background:
-    radial-gradient(
-      circle at 90% 90%,
+    radial-gradient(circle at 90% 90%,
       rgba(236, 72, 153, 0.5) 0%,
-      rgba(2, 6, 23, 0) 60%
-    ),
+      rgba(2, 6, 23, 0) 60%),
     var(--bg-deep);
   border-color: rgba(255, 20, 165, 0.55);
   color: #fff;
@@ -1414,12 +1444,10 @@
   left: 22px;
   right: 22px;
   height: 1px;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(255, 20, 165, 0.5),
-    transparent
-  );
+  background: linear-gradient(90deg,
+      transparent,
+      rgba(255, 20, 165, 0.5),
+      transparent);
   border-radius: 1px;
 }
 
@@ -1651,6 +1679,7 @@
 }
 
 @keyframes float {
+
   0%,
   100% {
     transform: translateY(0);
@@ -1662,6 +1691,7 @@
 }
 
 @keyframes eve-bounce {
+
   0%,
   60%,
   100% {

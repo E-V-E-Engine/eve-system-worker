@@ -1,6 +1,6 @@
 """
 Task Planner for E.V.E. Master v9.0
-Breaks complex tasks into sequential steps.
+Breaks complex tasks into steps with explicit dependencies.
 
 FIXED:
 - Import path made resilient: tries 'core.config' first, falls back to env var
@@ -11,6 +11,7 @@ FIXED:
 from groq import Groq
 from openai import OpenAI
 import json
+from execution_graph import parse_steps
 import os
 from typing import List, Dict, Optional
 
@@ -75,7 +76,7 @@ class TaskPlanner:
             }
 
         # Fast-path: image file attached + design/code/build request → coding only
-        # The coding worker (kimi-k2.5:cloud) has vision and can see the image directly.
+        # Image attachments require a vision-enabled worker.
         # No need to route through analysis first.
         if files and any(f.get('mime_type', '').startswith('image/') for f in files):
             design_keywords = [
@@ -194,13 +195,28 @@ class TaskPlanner:
 
     def _parse_plan_result(self, result: Dict) -> Dict:
         """Validate and normalise the plan dict returned by an LLM."""
-        if "steps" not in result or not isinstance(result["steps"], list):
+        if not isinstance(result, dict):
             return self._default_plan()
 
         valid_types = {
             "coding", "documentation", "analysis",
             "general", "image_generation"
         }
+        if "graph" in result:
+            try:
+                graph = parse_steps(result["graph"], valid_types)
+            except ValueError as exc:
+                print(f"Planner returned an invalid dependency graph: {exc}")
+            else:
+                return {
+                    "steps": [step.capability for step in graph],
+                    "graph": graph,
+                    "is_multi_step": len(graph) > 1,
+                    "step_prompts": {step.capability: step.prompt for step in graph},
+                    "reasoning": result.get("reasoning", "AI task planning"),
+                }
+        if not isinstance(result.get("steps"), list):
+            return self._default_plan()
         type_aliases = {
             "code": "coding", "programming": "coding", "development": "coding",
             "doc": "documentation", "docs": "documentation", "writing": "documentation",
@@ -211,7 +227,9 @@ class TaskPlanner:
         }
 
         valid_steps = []
-        for step in result["steps"]:
+        for step in result["steps"][:3]:
+            if not isinstance(step, str):
+                continue
             s = step.lower().strip()
             s = type_aliases.get(s, s)
             if s in valid_types:
@@ -222,11 +240,14 @@ class TaskPlanner:
 
         # Safely extract and map step sub-prompts
         raw_prompts = result.get("step_prompts", {})
+        if not isinstance(raw_prompts, dict):
+            raw_prompts = {}
         step_prompts = {}
         for step in valid_steps:
             # Fallback if the LLM didn't provide a specific prompt for this step
             prompt_for_step = raw_prompts.get(step, f"Take care of the {step} part of the user's request.")
-            step_prompts[step] = prompt_for_step
+            if isinstance(prompt_for_step, str) and prompt_for_step.strip():
+                step_prompts[step] = prompt_for_step
 
         plan = {
             "steps": valid_steps,
@@ -340,13 +361,16 @@ Examples:
 - "what does this file say [pdf file]"      → ["analysis"]  (single — reading uploaded file)
 - "write code for fibonacci and a pdf about it" → ["coding", "documentation"]
 
-Respond with JSON:
+Use unique step IDs. Add a dependency only when a step needs another step's output.
+Coding and analysis can run independently when each has all its inputs already.
+For a report that combines their outputs, have the report depend on both.
+
+Respond with JSON in this shape:
 {{
-  "steps": ["type1", "type2"],
-  "step_prompts": {{
-    "type1": "Specific instruction for the first worker",
-    "type2": "Specific instruction for the second worker"
-  }},
+  "graph": [
+    {{"id": "first", "type": "analysis", "prompt": "Specific instruction", "depends_on": []}},
+    {{"id": "second", "type": "documentation", "prompt": "Specific instruction", "depends_on": ["first"]}}
+  ],
   "reasoning": "what the user wants to accomplish"
 }}"""
 

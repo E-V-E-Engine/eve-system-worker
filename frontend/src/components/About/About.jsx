@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from "react";
-import "./About.css";
+import "./about.css";
 import aboutVideo1 from "/about_video1.mp4";
 import aboutVideo2 from "/about_video2.mp4";
 import { Link } from "react-router-dom";

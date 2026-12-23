@@ -1,17 +1,56 @@
-
+x-worker: &worker
+  image: eve-system-worker:local
+  restart: unless-stopped
+  env_file: ./backend/.env
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  environment: &worker-env
+    EVE_HEALTH_PORT: '5002'
+    MASTER_HOST: ${MASTER_HOST:?Set MASTER_HOST in backend/.env}
+    WORKER_HOST: ${WORKER_HOST:?Set WORKER_HOST to this machine's reachable address}
+    INTERNAL_API_KEY: ${INTERNAL_API_KEY:?Set the shared INTERNAL_API_KEY}
+    GROQ_API_KEY: ${GROQ_API_KEY:?Set GROQ_API_KEY}
+    EVE_RECEIPT_DIR: /state
+  volumes:
+    - worker-receipts:/state
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - "import json,os,sys,urllib.request; url='http://127.0.0.1:'+os.environ['EVE_HEALTH_PORT']+'/health'; d=json.load(urllib.request.urlopen(url,timeout=3)); sys.exit(0 if d.get('agent_id') and d.get('status')=='healthy' else 1)"
+    interval: 10s
+    timeout: 5s
+    retries: 10
+    start_period: 30s
 
 services:
   doc-worker:
+    <<: *worker
     build:
       context: ./backend
       dockerfile: Dockerfile.worker
     container_name: eve-doc-worker
-    restart: always
-    env_file:
-      - ./backend/.env
+    command: ["python", "workers/doc_worker.py"]
+    ports: ["${EVE_BIND_ADDRESS:-127.0.0.1}:5002:5002"]
+
+  coding-worker:
+    <<: *worker
     environment:
-      - OLLAMA_HOST=http://host.docker.internal:11434
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    ports:
-      - "5002:5002"
+      <<: *worker-env
+      EVE_HEALTH_PORT: '5001'
+    profiles: ["all", "coding"]
+    command: ["python", "workers/coding_worker.py"]
+    ports: ["${EVE_BIND_ADDRESS:-127.0.0.1}:5001:5001"]
+
+  analysis-worker:
+    <<: *worker
+    environment:
+      <<: *worker-env
+      EVE_HEALTH_PORT: '5003'
+    profiles: ["all", "analysis"]
+    command: ["python", "workers/analysis_worker.py"]
+    ports: ["${EVE_BIND_ADDRESS:-127.0.0.1}:5003:5003"]
+
+volumes:
+  worker-receipts:

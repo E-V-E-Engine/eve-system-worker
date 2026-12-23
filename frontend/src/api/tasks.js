@@ -2,11 +2,10 @@
 // All requests go to the FastAPI backend (port 8000),
 // which then proxies to the master controller (port 8001).
 
-import { apiFetch } from "./client";
+import { API_BASE, apiFetch } from "./client";
 
 
 async function apiFetchForm(path, formData) {
-  const API_BASE = import.meta.env.VITE_API_URL || "http://parvathy.local:8000";
   const res = await fetch(`${API_BASE}${path}`, {
     method: "POST",
     credentials: "include",
@@ -18,7 +17,7 @@ async function apiFetchForm(path, formData) {
     try {
       const err = await res.json();
       message = err.detail || err.message || message;
-    } catch (_) {}
+    } catch (_) { }
     throw new Error(message);
   }
 
@@ -31,8 +30,30 @@ async function apiFetchForm(path, formData) {
  * @param {string|null} conversationId Existing conversation ID (null = new)
  * @param {File[]}      files          Optional attachments
  */
-export async function sendMessage(message, conversationId = null, files = []) {
+export function newRequestId() {
+  // randomUUID is unavailable on plain HTTP LAN origins.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  return hex.replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5");
+}
+
+export async function jobProgress(id, cancel = false) {
+  const res = await fetch(`${API_BASE}/api/tasks/jobs/${id}${cancel ? "/cancel" : ""}`, {
+    method: cancel ? "POST" : "GET",
+    credentials: "include",
+    cache: "no-store",
+    signal: AbortSignal.timeout(6000),
+  });
+  if (res.status === 404) return null; // The master is still preparing the plan.
+  if (!res.ok) throw new Error("Task status unavailable");
+  return res.json();
+}
+
+export async function sendMessage(message, conversationId = null, files = [], requestId = newRequestId()) {
   const form = new FormData();
+  form.append("request_id", requestId);
   form.append("message", message);
   if (conversationId) form.append("conversation_id", conversationId);
   files.forEach((f) => form.append("files", f));

@@ -12,6 +12,7 @@ import socket
 import requests
 from pathlib import Path
 from dotenv import load_dotenv
+from core.launch_config import launch_targets
 
 # Force UTF-8 output so emoji in print() don't crash on Windows CP1252 consoles
 if hasattr(sys.stdout, 'reconfigure'):
@@ -103,16 +104,20 @@ print("=" * 70)
 master_host = os.getenv("MASTER_HOST", "localhost")
 master_port = int(os.getenv("MASTER_PORT", 8001))
 
-print(f"\n📡 Master will bind to: http://{master_host}:{master_port}")
+try:
+    MASTERS, workers = launch_targets(ENV, master_port)
+except ValueError as exc:
+    sys.exit(str(exc))
+
+print(f"\n📡 Master address: http://{master_host}:{master_port}")
 
 # ─────────────────────────────────────────────────────────────
 # check port availability
 # ─────────────────────────────────────────────────────────────
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-    if s.connect_ex(("localhost", master_port)) == 0:
-        print(f"\n⚠️  Port {master_port} already in use")
-        print(f"Check: http://localhost:{master_port}/health")
-        sys.exit(0)
+if MASTERS:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if s.connect_ex(("localhost", master_port)) == 0:
+            sys.exit(f"Master port {master_port} is already in use")
 
 # ─────────────────────────────────────────────────────────────
 # LOG DIRECTORY  (logs/ lives next to start_system.py)
@@ -150,12 +155,6 @@ if not master_script.exists():
     print(f"Missing: {master_script}")
     sys.exit(1)
 
-# Define masters to launch: (id, port)
-MASTERS = [
-    ("master-1", master_port),       # primary on configured port (default 8001)
-    # ("master-2", master_port + 1),   # standby disabled temporarily to save Aiven DB connections
-]
-
 master_processes = []
 
 for mid, mport in MASTERS:
@@ -174,8 +173,8 @@ for mid, mport in MASTERS:
     print(f"   {mid} PID: {p.pid}  (port {mport})")
     time.sleep(2)
 
-# Keep reference to primary for shutdown
-master_process = master_processes[0][2]
+# Keep reference to primary for shutdown (only if a master was started)
+master_process = master_processes[0][2] if master_processes else None
 
 # Forward stdout from ALL masters (not just primary) so standby logs are visible
 for mid, mport, proc in master_processes:
@@ -227,16 +226,9 @@ time.sleep(3)
 # ─────────────────────────────────────────────────────────────
 print("\n2 Starting Workers...")
 
-"""workers = [
-    ("Coding Worker",        "workers/coding_worker.py"),
-    ("Documentation Worker", "workers/doc_worker.py"),
-    ("Analysis Worker",      "workers/analysis_worker.py"),
-]
-"""
-
 worker_processes = []
 
-"""for name, rel in workers:
+for name, rel in workers:
 
     script = ROOT_DIR / rel
 
@@ -263,10 +255,10 @@ worker_processes = []
         daemon=True,
     ).start()
 
-    time.sleep(4)"""
+    time.sleep(4)
 
-"""def worker_watcher():
-    
+def worker_watcher():
+    """Background thread to auto-restart crashed workers"""
     while True:
         time.sleep(5)
         for w in worker_processes:
@@ -288,7 +280,7 @@ worker_processes = []
                 w["process"] = new_p
                 print(f"   🔄 Restarted {w['name']} (new PID: {new_p.pid})")
 
-threading.Thread(target=worker_watcher, daemon=True).start()"""
+threading.Thread(target=worker_watcher, daemon=True).start()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -301,31 +293,39 @@ print("✅ E.V.E. SYSTEM RUNNING")
 print("=" * 70)
 
 for mid, mport, proc in master_processes:
-    role = "ACTIVE" if mid == "master-1" else "STANDBY"
-    print(f"\n{mid} ({role}): http://localhost:{mport}")
+    print(f"\n{mid}: http://localhost:{mport}")
     print(f"   Health: http://localhost:{mport}/health")
 
-print(f"\nWorkers: http://localhost:{master_port}/list_workers")
+print(f"\nWorkers: http://{master_host}:{master_port}/list_workers")
 
 print("\nBackend : http://localhost:8000")
 print("Frontend: http://localhost:5173")
 
-print("\n🛡️  Failover: If master-1 dies, master-2 auto-promotes to ACTIVE")
 print("Press Ctrl+C to stop")
 
 # ─────────────────────────────────────────────────────────────
 # shutdown
 # ─────────────────────────────────────────────────────────────
 try:
-    master_process.wait()
+    if master_process is not None:
+        # Master laptop: block until master exits
+        master_process.wait()
+    else:
+        # Agent laptop: no master process — just keep the script alive
+        # Workers run in subprocesses; this loop keeps the watcher thread alive
+        while True:
+            time.sleep(60)
 
 except KeyboardInterrupt:
+    pass
 
+finally:
     print("\nStopping services...")
 
     for mid, mport, proc in master_processes:
-        proc.terminate()
-        print(f"   Stopped {mid}")
+        if proc.poll() is None:
+            proc.terminate()
+            print(f"   Stopped {mid}")
 
     for w in worker_processes:
         p = w["process"]

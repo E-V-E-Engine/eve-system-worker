@@ -1,5 +1,5 @@
 // api/profile.js
-import { apiFetch } from "./client";
+import { API_BASE, apiFetch } from "./client";
 
 export const getProfile = () => apiFetch("/api/profile");
 
@@ -10,7 +10,6 @@ export const updateProfile = (data) =>
   });
 
 export const uploadAvatar = async (file) => {
-  const API_BASE = import.meta.env.VITE_API_URL || "http://parvathy.local:8000";
   const formData = new FormData();
   formData.append("file", file);
 
@@ -26,7 +25,7 @@ export const uploadAvatar = async (file) => {
     try {
       const err = await res.json();
       message = err.detail || err.message || message;
-    } catch (_) {}
+    } catch (_) { }
     throw new Error(message);
   }
 

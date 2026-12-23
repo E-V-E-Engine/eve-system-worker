@@ -44,3 +44,9 @@ def get_current_user(request: Request):
         raise HTTPException(status_code=401, detail="Token expired — please log in again")
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+
+def require_admin(user: dict = Depends(get_current_user)):
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Administrator access required")
+    return user

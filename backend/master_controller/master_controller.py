@@ -2,11 +2,11 @@
 E.V.E. MASTER CONTROLLER v9.6
 - Task Planning: Breaks complex tasks into steps
 - Answer Validation: Checks quality before returning
-- Multi-step Execution: Sequential task handling
+- Multi-step Execution: Dependency-aware execution
 - Response Cache: Deduplicates identical queries
 - ML Performance Tracking: Predictive worker scoring
 - Health Monitoring: Real-time worker health
-- Task Queue: Async overflow with priority handling
+- Task Queue: Bounded FIFO by capability
 
 FIXES applied in v9.6:
 - WorkerExecutor now uses httpx.AsyncClient (non-blocking async HTTP calls)
@@ -18,8 +18,7 @@ FIXES applied in v9.6:
   on startup, preventing unlimited disk growth.
 - Multi-step context increased from 500 → 2000 chars so step 2+ workers
   receive enough of the previous result to be useful.
-- INTERNAL_API_KEY missing now logs a loud warning instead of silently
-  leaving the master open to unauthenticated calls.
+- A shared internal API key is required for master and worker requests.
 """
 import sys, os
 
@@ -42,16 +41,21 @@ from typing import Dict, Optional, List
 import uvicorn
 import asyncio
 import time
-import httpx          # async HTTP — replaces blocking requests.post
+import httpx
+from secrets import compare_digest
 
 import base64
 import json
+import re
+import uuid
+import hashlib
+import logging
+from dataclasses import asdict
+from contextlib import nullcontext
+from core import jobs
 from contextlib import asynccontextmanager
 from groq import Groq
 from openai import OpenAI
-
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 # Core database & config
 from core.database import (
@@ -59,10 +63,9 @@ from core.database import (
     get_available_agents, create_task, store_execution_result,
     log_system_event, get_system_stats, store_message,
     create_or_get_conversation, get_last_n_messages, assign_task_to_agent,
-    get_conversation_summaries
+    get_conversation_summaries, set_task_status
 )
 from core.config import MASTER_HOST, MASTER_PORT, MASTER_ID, GROQ_API_KEY, GROQ_API_KEY_2, CEREBRAS_API_KEY, INTERNAL_API_KEY
-from core.database import register_master as db_register_master
 
 # Master subsystems
 from task_planner import TaskPlanner
@@ -72,16 +75,9 @@ from worker_health_monitor import WorkerHealthMonitor
 from response_cache import ResponseCache
 from performance_tracker import PerformanceTracker          # ML-enhanced, disk-persistent
 from master_failover import MasterState, failover_monitor, should_process_request
-from task_queue import SmartTaskQueue, AgentQueueManager, Priority  # queue system
-
-# ai_router integration — inject shared AgentQueueManager so ai_router's
-# queue_task calls also land in the per-capability FIFO queues.
-try:
-    import ai_router as _ai_router
-    _AI_ROUTER_AVAILABLE = True
-except ImportError:
-    _AI_ROUTER_AVAILABLE = False
-    print("⚠️  ai_router not found — queue bridging disabled")
+from dispatch_queue import DispatchQueue, DispatchUnavailable
+from artifact_validation import validated_artifact
+from execution_graph import Step, run_steps
 
 # Document parsing — optional (graceful fallback if workers pkg not on path)
 try:
@@ -139,7 +135,7 @@ class IntelligentRouter:
         self.health_monitor = WorkerHealthMonitor()
         self.cache          = ResponseCache(ttl_seconds=3600, max_entries=1000)
         self.tracker        = PerformanceTracker()           # ML tracker (replaces analytics)
-        self.task_queue     = AgentQueueManager(max_queue_size=500, enable_work_stealing=True)  # per-capability FIFO
+        self.task_queue = DispatchQueue()
 
         self.memory      = ConversationMemory(groq_api_key)
         self.health_monitor.start_monitoring()
@@ -389,8 +385,8 @@ class FileProcessor:
 
     MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
     ALLOWED_MIME_PREFIXES = (
-        "text/", "image/", 
-        "application/pdf", "application/json", 
+        "text/", "image/",
+        "application/pdf", "application/json",
         "application/msword", "application/vnd.openxmlformats"
     )
 
@@ -405,11 +401,11 @@ class FileProcessor:
 
         for file in files:
             content = await file.read()
-            
+
             # Security: Size limit
             if len(content) > cls.MAX_FILE_SIZE:
                 raise HTTPException(400, f"File {file.filename} exceeds 10MB limit.")
-                
+
             # Security: MIME type check (allowlist)
             ctype = file.content_type or "application/octet-stream"
             if not any(ctype.startswith(prefix) for prefix in cls.ALLOWED_MIME_PREFIXES):
@@ -463,7 +459,7 @@ class WorkerExecutor:
 
     @staticmethod
     async def execute(worker: Dict, message: str, files: List[Dict] = None,
-                      context: str = "", timeout: int = 240) -> tuple:
+                      context: str = "", timeout: int = 240, execution_id=None, recover=False) -> tuple:
         """
         Async call to worker /execute endpoint.
         Returns: (output_text, success, duration_secs, extra_data_dict)
@@ -479,20 +475,47 @@ class WorkerExecutor:
 
         try:
             client = WorkerExecutor._get_client()
-            resp = await client.post(url, json=payload, timeout=timeout)
+            headers = {"X-Internal-Key": INTERNAL_API_KEY}
+            if execution_id:
+                payload["execution_id"] = execution_id
+            if not recover:
+                try:
+                    resp = await client.post(url, json=payload, timeout=timeout, headers=headers)
+                    recover = resp.status_code == 202
+                except httpx.TransportError:
+                    if not execution_id:
+                        raise
+                    recover = True
+            if recover:
+                receipt_url = url.removesuffix("/execute") + "/executions/" + execution_id
+                async with asyncio.timeout(timeout):
+                    delay = 0.5
+                    while True:
+                        try:
+                            resp = await client.get(receipt_url, headers=headers, timeout=5)
+                            if resp.status_code == 409 and resp.headers.get("X-EVE-Resume") == "1":
+                                resp = await client.post(receipt_url + "/resume", headers=headers, timeout=timeout)
+                            if resp.status_code not in (202, 429, 503):
+                                break
+                        except httpx.TransportError:
+                            pass
+                        await asyncio.sleep(delay)
+                        delay = min(3, delay * 1.5)
             duration = time.time() - start
 
             if resp.status_code == 200:
                 result     = resp.json()
-                output     = result.get("result", "")
-                success    = result.get("success", True)
+                output = result.get("result", "")
+                if not isinstance(output, str):
+                    return "Worker returned an invalid response", False, duration, {}
+                success = result.get("success") is True
                 extra_data = {}
 
                 if "file" in result:
                     extra_data["file"] = result["file"]
-                    print(f"   📎 File returned: {result['file'].get('filename', 'unknown')}")
+                    print("   📎 Worker returned a file")
 
-                if not success or "error" in output.lower()[:100]:
+                if not success:
                     return output, False, duration, extra_data
 
                 print(f"   ✅ Success in {duration:.1f}s")
@@ -520,35 +543,15 @@ class DiskFileStorage:
     unlimited disk growth from accumulated PDFs/DOCXs.
     """
 
-    FILE_TTL_HOURS = 24  # Delete generated files older than this
-
     def __init__(self, base_dir: str = None):
         if base_dir is None:
             base_dir = os.path.join(_BACKEND, "static", "generated_files")
         self.base_dir = base_dir
-        os.makedirs(self.base_dir, exist_ok=True)
-        self._cleanup_old_files()
-
-    def _cleanup_old_files(self):
-        """Delete file directories older than FILE_TTL_HOURS."""
-        try:
-            cutoff = time.time() - (self.FILE_TTL_HOURS * 3600)
-            removed = 0
-            for entry in os.scandir(self.base_dir):
-                if entry.is_dir() and entry.stat().st_mtime < cutoff:
-                    import shutil
-                    shutil.rmtree(entry.path, ignore_errors=True)
-                    removed += 1
-            if removed:
-                print(f"   🧹 DiskFileStorage: removed {removed} expired file(s) "
-                      f"(older than {self.FILE_TTL_HOURS}h)")
-        except Exception as e:
-            print(f"   ⚠️  DiskFileStorage cleanup error: {e}")
 
     def store(self, file_id: str, content_b64: str, filename: str, mime_type: str):
         """Save file content and metadata to disk."""
         file_dir = os.path.join(self.base_dir, file_id)
-        os.makedirs(file_dir, exist_ok=True)
+        os.makedirs(file_dir, exist_ok=False)
         # Save raw binary
         import base64 as _b64
         with open(os.path.join(file_dir, filename), "wb") as f:
@@ -560,13 +563,18 @@ class DiskFileStorage:
 
     def get(self, file_id: str) -> Optional[Dict]:
         """Read file from disk. Returns {content_bytes, filename, mime_type} or None."""
+        if not re.fullmatch(r"file_(?:[a-f0-9]{32}|[0-9]+_[0-9]+)", file_id):
+            return None
         file_dir = os.path.join(self.base_dir, file_id)
         meta_path = os.path.join(file_dir, "_meta.json")
         if not os.path.exists(meta_path):
             return None
         with open(meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
-        file_path = os.path.join(file_dir, meta["filename"])
+        filename = meta["filename"]
+        if filename in {".", "..", "_meta.json"} or any(char in filename for char in "/\\:\r\n\x00"):
+            return None
+        file_path = os.path.join(file_dir, filename)
         if not os.path.exists(file_path):
             return None
         with open(file_path, "rb") as f:
@@ -590,6 +598,9 @@ async def lifespan(app: FastAPI):
     print("=" * 60)
     print(f"Master ID: {MASTER_ID}")
 
+    if not INTERNAL_API_KEY:
+        raise RuntimeError("Set INTERNAL_API_KEY before starting the master")
+
     try:
         print("\n🔍 Initializing database...")
         init_database()
@@ -602,25 +613,9 @@ async def lifespan(app: FastAPI):
     router = IntelligentRouter(GROQ_API_KEY)
     print(f"🧠 AI: {'Active' if router.client else 'Disabled (no GROQ_API_KEY)'}")
 
-    # ── Security warning if INTERNAL_API_KEY is not configured ──────────────
-    if not INTERNAL_API_KEY:
-        print("\n" + "⚠️ " * 20)
-        print("WARNING: INTERNAL_API_KEY is not set in your .env file!")
-        print("The master controller is accepting requests from ANY caller.")
-        print("Set INTERNAL_API_KEY=<random-secret> in backend/.env to lock it down.")
-        print("⚠️ " * 20 + "\n")
-    # ────────────────────────────────────────────────────────────────────────
-
-    # ── Bridge ai_router → AgentQueueManager ────────────────────────────────
-    # Any queue_task() call inside ai_router will now also enqueue into the
-    # per-capability FIFO queues, keeping both systems in sync.
-    if _AI_ROUTER_AVAILABLE:
-        _ai_router.set_agent_queue_manager(router.task_queue)
-        print("   🔗 ai_router bridged to AgentQueueManager")
-    # ────────────────────────────────────────────────────────────────────────
     # ── Register this master in DB and start failover monitor ────────────────
-    db_register_master(MASTER_ID, "localhost", MASTER_PORT)
-    _master_state = MasterState(MASTER_ID, "localhost", MASTER_PORT)
+    advertised_host = os.getenv("MASTER_ADVERTISE_HOST", "localhost")
+    _master_state = await asyncio.to_thread(MasterState, MASTER_ID, advertised_host, MASTER_PORT)
     _failover_task = asyncio.create_task(failover_monitor(_master_state))
     app.state.master_state = _master_state
     app.state.failover_task = _failover_task
@@ -628,7 +623,14 @@ async def lifespan(app: FastAPI):
     print(f"\n✅ Master ready at http://{MASTER_HOST}:{MASTER_PORT}")
     print("=" * 60 + "\n")
 
-    yield
+    watchdog = asyncio.create_task(expire_jobs(_master_state))
+    dispatcher = asyncio.create_task(dispatch_jobs(_master_state))
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+        dispatcher.cancel()
+        await asyncio.gather(dispatcher, watchdog, return_exceptions=True)
 
     # Cancel failover monitor on shutdown
     _failover_task.cancel()
@@ -670,12 +672,10 @@ class InternalAuthMiddleware(BaseHTTPMiddleware):
     OPEN_PATHS = {"/health", "/docs", "/openapi.json"}
 
     async def dispatch(self, request: Request, call_next):
-        if not INTERNAL_API_KEY:
-            return await call_next(request)  # no key configured → skip
         if request.url.path in self.OPEN_PATHS:
             return await call_next(request)  # health/docs always open
         key = request.headers.get("X-Internal-Key", "")
-        if key != INTERNAL_API_KEY:
+        if not INTERNAL_API_KEY or not compare_digest(key.encode(), INTERNAL_API_KEY.encode()):
             return StarletteJSONResponse(
                 {"error": "Unauthorized — invalid or missing X-Internal-Key"},
                 status_code=401
@@ -683,6 +683,21 @@ class InternalAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 app.add_middleware(InternalAuthMiddleware)
+
+
+@app.get("/metrics", include_in_schema=False)
+def queue_metrics():
+    """Bounded Prometheus gauges. The internal-key middleware protects this route."""
+    from fastapi.responses import PlainTextResponse
+    with jobs.transaction() as cur:
+        cur.execute("""SELECT count(*) FILTER (WHERE owner IS NULL) AS queued,
+                              count(*) FILTER (WHERE owner IS NOT NULL) AS claimed,
+                              count(*) FILTER (WHERE deadline<=now()) AS overdue
+                       FROM eve_jobs WHERE result IS NULL""")
+        counts = cur.fetchone()
+    body = "".join(f"# TYPE eve_jobs_{key} gauge\neve_jobs_{key} {counts[key]}\n"
+                   for key in ("queued", "claimed", "overdue"))
+    return PlainTextResponse(body, media_type="text/plain; version=0.0.4")
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -692,56 +707,50 @@ app.add_middleware(InternalAuthMiddleware)
 
 @app.post("/process_message")
 async def process_message(
-    user_id: str = Form(...),
+    request: Request,
+    user_id: int = Form(..., gt=0),
     message: str = Form(...),
     conversation_id: Optional[str] = Form(None),
-    files: Optional[List[UploadFile]] = File(None)
+    files: Optional[List[UploadFile]] = File(None),
+    request_id: Optional[uuid.UUID] = Form(None)
 ):
     """
     Full pipeline:
       cache check → plan → context → execute → validate → cache store → return
     """
-    start_time = time.time()
+    if not should_process_request(request.app.state.master_state):
+        raise HTTPException(409, "This master is on standby")
     print("\n" + "=" * 60)
-    print(f"📨 MESSAGE: {message[:80]}...")
+    print("📨 MESSAGE RECEIVED")
     print("=" * 60)
 
-    # Conversation setup
-    if not conversation_id:
-        import uuid
-        conversation_id = f"{user_id}_{uuid.uuid4().hex[:12]}"
-    uid_int = int(user_id) if str(user_id).isdigit() else 1
-    create_or_get_conversation(conversation_id, user_id=uid_int)
+    job_id = str(request_id or uuid.uuid4())
+    conversation_id = conversation_id or f"{user_id}_{job_id}"
+    file_data, file_context = await file_processor.process_uploads(files or [])
+    fingerprint = hashlib.sha256(json.dumps([conversation_id, message, file_data], sort_keys=True).encode()).hexdigest()
+    if await asyncio.to_thread(jobs.lookup, job_id, user_id):
+        return await wait_for_job(job_id, user_id, fingerprint)
+    user_id = str(user_id)
+    if await asyncio.to_thread(create_or_get_conversation, conversation_id, int(user_id)) is None:
+        raise HTTPException(404, "Conversation not found")
 
     # Fetch history BEFORE storing the current message, so that workers
     # don't mistakenly receive the full un-split global prompt in their conversational context blocks.
     history = get_last_n_messages(conversation_id, n=10)
-    
-    user_msg_id = store_message(conversation_id, 'user', message)
 
-    # Process file uploads
-    file_data, file_context = await file_processor.process_uploads(files or [])
-
-    # ── CACHE CHECK ──────────────────────────────────────────────────────────
-    # Only check cache for text-only requests (files bypass cache).
-    # Cache is USER-SCOPED: user_id is part of the hash so users never
-    # receive each other's cached responses.
-    if not file_data and router:
-        cached_response = router.cache.get(message, user_id=user_id)
-        if cached_response:
-            print("💾 Cache HIT — returning cached response")
-            store_message(conversation_id, 'assistant', cached_response)
-            return {"response": cached_response, "conversation_id": conversation_id,
-                    "cache_hit": True}
-    # ─────────────────────────────────────────────────────────────────────────
+    cached = router.cache.get(message, user_id=user_id) if not history and not file_data else None
+    if cached:
+        await asyncio.to_thread(jobs.submit, job_id, int(user_id), conversation_id, fingerprint,
+                                {"message": message, "cached": cached})
+        return await wait_for_job(job_id, user_id, fingerprint)
 
     # ── CONTEXT MEMORY ───────────────────────────────────────────────────────
     # 1. Fetch all stored thread-summaries for this conversation.
     # 2. Route the current message to an existing thread or identify it as new.
     # 3. If matched, inject that thread's summary so the AI has prior context.
     stored_threads   = get_conversation_summaries(conversation_id)
-    matched_thread_id, matched_topic = router.memory.check_and_match_thread(
-        message, stored_threads
+    matched_thread_id, matched_topic = await asyncio.to_thread(
+        router.memory.check_and_match_thread, message, stored_threads
     )
 
     summary_context = ""
@@ -768,7 +777,100 @@ async def process_message(
     task_plan = await asyncio.to_thread(router.planner.plan_task, message, file_data)
     # ─────────────────────────────────────────────────────────────────────────
 
-    # ── EXECUTION ────────────────────────────────────────────────────────────
+    if task_plan.get("graph"):
+        task_plan["graph"] = [asdict(step) for step in task_plan["graph"]]
+    payload = dict(message=message, file_data=file_data, file_context=effective_file_context,
+                   history=json.loads(json.dumps(history, default=str)), summary=summary_context,
+                   thread=matched_thread_id, topic=matched_topic, plan=task_plan)
+    await asyncio.to_thread(jobs.submit, job_id, int(user_id), conversation_id, fingerprint, payload)
+    return await wait_for_job(job_id, user_id, fingerprint)
+
+
+async def wait_for_job(job_id, user, fingerprint):
+    while True:
+        row = await asyncio.to_thread(jobs.lookup, job_id, user)
+        if not row or row["fingerprint"] != fingerprint:
+            raise HTTPException(422, "Request ID already used for different work")
+        if row["result"] is not None:
+            return row["result"]
+        await asyncio.sleep(0.75)
+
+
+async def expire_jobs(state):
+    # Independent of available dispatch slots, including when all workers hang.
+    while True:
+        try:
+            if should_process_request(state):
+                for row in await asyncio.to_thread(jobs.expired):
+                    key = str(row["id"])
+                    _, workers = await asyncio.to_thread(jobs.cancel, key, row["user_id"], timeout=True)
+                    await jobs.stop_workers(key, workers, {"X-Internal-Key": INTERNAL_API_KEY})
+        except Exception:
+            logging.exception("Unable to expire overdue jobs")
+        await asyncio.sleep(1)
+
+
+async def dispatch_jobs(state):
+    running = set()
+    try:
+        while True:
+            if should_process_request(state) and len(running) < 4:
+                try:
+                    job = await asyncio.to_thread(jobs.claim)
+                except Exception:
+                    logging.exception("Unable to claim pending work")
+                    await asyncio.sleep(3)
+                    continue
+                if job:
+                    task = asyncio.create_task(run_job(job))
+                    running.add(task)
+                    task.add_done_callback(running.discard)
+                    continue
+            await asyncio.sleep(0.5)
+    finally:
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+
+async def run_job(job):
+    work = asyncio.create_task(resume_job(job))
+    try:
+        while not work.done():
+            done, _ = await asyncio.wait([work], timeout=4)
+            if not done and not await asyncio.to_thread(jobs.renew, job):
+                return
+        await work
+    except Exception:
+        if await asyncio.to_thread(jobs.renew, job):
+            logging.exception("Error handling job %s", job["id"])
+            await asyncio.to_thread(jobs.finish, job, {
+                "request_id": job["id"], "conversation_id": job["conversation_id"],
+                "response": "Execution interrupted. Check the job before retrying.",
+                "execution_status": "failed",
+            })
+    finally:
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
+
+
+async def resume_job(job):
+    data = job["request"]
+    conversation_id = job["conversation_id"]
+    user_id = str(job["user_id"])
+    user_msg_id = job["user_message"]
+    if "cached" in data:
+        await asyncio.to_thread(jobs.finish, job, {
+            "response": data["cached"], "conversation_id": conversation_id,
+            "request_id": job["id"], "execution_status": "completed", "cache_hit": True,
+        })
+        return
+    message, file_data, history = data["message"], data["file_data"], data["history"]
+    summary_context, effective_file_context = data["summary"], data["file_context"]
+    matched_thread_id, matched_topic = data["thread"], data["topic"]
+    task_plan = data["plan"]
+    if task_plan.get("graph"):
+        task_plan["graph"] = [Step(**step) for step in task_plan["graph"]]
     response_text = None
     extra_data    = {}
 
@@ -776,12 +878,19 @@ async def process_message(
         print(f"\n🎯 Multi-step: {len(task_plan['steps'])} steps")
         response_text, extra_data = await execute_multi_step(
             task_plan, message, file_data, effective_file_context,
-            history, conversation_id, user_id, summary_context
+            history, conversation_id, user_id, summary_context, job=job
         )
     else:
         step_type = task_plan['steps'][0]
 
-        if step_type == "general" and len(message.strip()) < 50 and not file_data:
+        if step_type == "general" and len(message.strip()) < 50 and not file_data and not task_plan.get("graph"):
+            if not await asyncio.to_thread(jobs.begin_direct, job):
+                await asyncio.to_thread(jobs.finish, job, {
+                    "response": "Direct model request interrupted. Review before retrying.",
+                    "conversation_id": conversation_id, "request_id": job["id"],
+                    "execution_status": "failed",
+                })
+                return
             print("\n🧠 Simple query — master answering directly")
             # answer_directly() calls Groq (blocking SDK) — offload to thread pool
             response_text = await asyncio.to_thread(
@@ -789,9 +898,10 @@ async def process_message(
             )
         else:
             print(f"\n🎯 Single-step: {step_type}")
+            step = task_plan["graph"][0] if task_plan.get("graph") else None
             response_text, extra_data = await execute_single_step(
-                step_type, message, file_data, effective_file_context,
-                history, conversation_id, user_id, summary_context
+                step_type, step.prompt if step else message, file_data, effective_file_context,
+                history, conversation_id, user_id, summary_context, job=job
             )
     # ─────────────────────────────────────────────────────────────────────────
 
@@ -801,7 +911,9 @@ async def process_message(
     # If a document was generated, we override the returned response_text so
     # the frontend and DB don't get cluttered with a 10-page essay.
     # The Answer Validator already scored the full essay inside execute_single_step!
-    if extra_data and "file" in extra_data:
+    if extra_data and extra_data.get("files"):
+        response_text = f"**{len(extra_data['files'])} documents ready.**"
+    elif extra_data and "file" in extra_data:
         file_info = extra_data["file"]
         import os
         name_only = os.path.splitext(file_info.get("filename", "Document"))[0].replace('_', ' ')
@@ -812,16 +924,23 @@ async def process_message(
     # ── CACHE STORE ──────────────────────────────────────────────────────────
     # Cache successful text responses only (not file results, not retries).
     # Scoped to user_id so responses are never shared across users.
-    if not file_data and response_text and not extra_data.get("file") and router:
+    if not history and not file_data and response_text and not extra_data.get("file") and router:
         if extra_data.get("validation_passed", True):
             router.cache.set(message, response_text, user_id=user_id)
         else:
             print("   ⚠️  Response failed AI validation — bypassing cache")
     # ─────────────────────────────────────────────────────────────────────────
-    import json
-    file_data_str = json.dumps(extra_data["file"]) if extra_data and "file" in extra_data else None
-    
-    assistant_msg_id = store_message(conversation_id, 'assistant', response_text, file_data=file_data_str)
+    failed = extra_data.get("validation_passed") is False
+    payload = {"response": response_text, "conversation_id": conversation_id,
+               "request_id": job["id"], "execution_status": "failed" if failed else "completed"}
+    if extra_data.get("file"):
+        payload["file"] = extra_data["file"]
+        if extra_data.get("files"):
+            payload["files"] = extra_data["files"]
+    assistant_msg_id = await asyncio.to_thread(jobs.finish, job, payload)
+    if failed:
+        return
+    stored_threads = await asyncio.to_thread(get_conversation_summaries, conversation_id)
 
     # ── UPDATE MEMORY ────────────────────────────────────────────────────────
     # After every response, upsert the correct thread-summary row.
@@ -840,7 +959,8 @@ async def process_message(
             router.memory._thread_summary_text(prev_thread_row)
             if prev_thread_row else ''
         )
-        router.memory.update_thread(
+        await asyncio.to_thread(
+            router.memory.update_thread,
             conversation_id  = conversation_id,
             user_id          = uid_int,
             thread_id        = matched_thread_id,
@@ -851,7 +971,8 @@ async def process_message(
             previous_summary = prev_summary
         )
     else:
-        router.memory.create_thread(
+        await asyncio.to_thread(
+            router.memory.create_thread,
             conversation_id  = conversation_id,
             user_id          = uid_int,
             topic_label      = matched_topic,
@@ -862,15 +983,6 @@ async def process_message(
         )
     # ─────────────────────────────────────────────────────────────────────────
 
-    total_time = time.time() - start_time
-    print(f"\n✅ Done in {total_time:.2f}s")
-    print("=" * 60 + "\n")
-
-    payload = {"response": response_text, "conversation_id": conversation_id}
-    if extra_data and "file" in extra_data:
-        payload["file"] = extra_data["file"]
-
-    return payload
 
 
 # =============================================================================
@@ -886,164 +998,104 @@ async def execute_single_step(
     conversation_id: str,
     user_id: str,
     summary_context: str = "",
-    validation_task: str = ""   # ← sub-prompt the validator should grade against
+    validation_task: str = "", *, job=None, step_id="single"
 ) -> tuple:
-    """
-    Full 4-stage pipeline for one task step:
-      1. Context analysis  (AI sees summary + recent messages)
-      2. Worker selection  (with SmartTaskQueue overflow)
-      3. Execution         (worker gets smart_context which embeds summary)
-      4. Validation + retry
-    Returns: (response_text, extra_data)
-    """
-    start_time = time.time()
+    """Dispatch a step, validate the result and record its final outcome."""
+    if job:
+        state = await asyncio.to_thread(jobs.step_state, job, step_id, message, step_type)
+        if state["result"] is not None:
+            return tuple(state["result"])
+        task_id = state["task_id"]
+    else:
+        task_id = await asyncio.to_thread(
+            create_task, user_id=int(user_id), task_desc=message, task_type=step_type, priority=1
+        )
+        state = {"attempt": 1, "worker": None, "feedback": ""}
 
-    # ── Rich task-start banner — picked up by frontend AgentTerminal parser ──
-    TASK_ICONS = {
-        "coding": "🔥", "documentation": "📝", "analysis": "📊",
-        "image_generation": "🎨", "general": "🤖",
-    }
-    task_icon = TASK_ICONS.get(step_type, "🤖")
-    task_label = step_type.upper().replace("_", " ")
-    print(f"\n{'='*60}")
-    print(f"{task_icon} {task_label} TASK RECEIVED")
-    print(f"{'='*60}")
-    print(f"Prompt: {message[:300]}")
-    print(f"{'─'*60}")
+    async def candidates():
+        agents = await asyncio.to_thread(get_available_agents, step_type)
+        compatible = {"analysis", "documentation"} if step_type == "image_generation" else {step_type}
+        if step_type == "general":
+            compatible.update({"analysis", "coding", "documentation"})
+        return [agent for agent in agents if agent["capability"] in compatible]
 
-    uid_int = int(user_id) if str(user_id).isdigit() else 1
-    task_id = create_task(user_id=uid_int, task_desc=message, task_type=step_type, priority=1)
-
-    # Stage 1: Context
-    print("\n📍 Stage 1: Context Analysis")
-    smart_context, _ = router.context_manager.get_smart_context(
-        message, history, file_context, summary_context
-    )
-
-    # Stage 2 + 3 + 4: Select → Execute → Validate (with retries)
-    response_text = None
-    extra_data    = {}
-    worker_name   = "Master-Controller"
-    success       = False
-    duration      = 0.0
-    max_retries   = 3
-
-    last_validation_reason = ""
-
-    for attempt in range(max_retries):
-        if attempt > 0:
-            print(f"\n   🔄 Retry {attempt + 1}/{max_retries}")
-
-        print(f"\n📍 Stage 2: Worker Selection (attempt {attempt + 1})")
-        available = get_available_agents(task_type=step_type)
-
-        # Fallback worker types if primary unavailable
-        if not available:
-            fallback_map = {
-                "coding":         ["general", "analysis"],
-                "documentation":  ["general", "analysis"],
-                "analysis":       ["general", "documentation"],
-                "image_generation": ["analysis", "coding", "general"],
-                "general":        ["analysis", "documentation", "coding"],
-            }
-            for fb_type in fallback_map.get(step_type, ["general"]):
-                available = get_available_agents(task_type=fb_type)
-                if available:
-                    print(f"   ↪ Fallback: using {fb_type} workers")
-                    break
-
-        if available:
-            worker = router.select_best_worker(step_type, available)
-        else:
-            worker = None
-
-        if worker:
-            # If the selected worker is busy, log it but still assign the task so it queues
-            if worker.get('status') == 'busy':
-                print(f"   ⏳ Worker {worker['agent_name']} is busy — queueing task...")
-
-        print("\n📍 Stage 3: Execution")
-        if worker:
-            try:
-                assign_task_to_agent(task_id, worker['agent_id'], order=attempt + 1)
-            except Exception as assign_err:
-                # PK conflict on retry is expected — but log unexpected errors
-                if "duplicate key" not in str(assign_err).lower():
-                    print(f"   ⚠️  Task assignment error: {assign_err}")
-
-            # Feed the validation reason back into the worker prompt so it learns from the mistake
-            current_message = message
-            if attempt > 0 and last_validation_reason:
-                current_message += f"\n\n[SYSTEM NOTE: Your previous attempt failed validation. Reason: {last_validation_reason}. Please correct this.]"
-
-            response_text, success, duration, extra_data = await worker_executor.execute(
-                worker, current_message, file_data, smart_context
+    try:
+        smart_context = None
+        validation_feedback = state["feedback"]
+        for attempt in range(state["attempt"], 3):
+            previous = state["worker"]
+            if not previous and smart_context is None:
+                smart_context, _ = await asyncio.to_thread(
+                    router.context_manager.get_smart_context, message, history, file_context, summary_context
+                )
+            reservation = nullcontext(previous) if previous else router.task_queue.reserve(
+                task_id, step_type, candidates, router.select_best_worker, timeout=25
             )
-            worker_name = worker['agent_name']
+            async with reservation as worker:
+                execution_id = f"{job['id']}.{step_id}.{attempt}" if job else None
+                if not previous:
+                    await asyncio.to_thread(
+                        assign_task_to_agent, task_id, worker["agent_id"], attempt,
+                        journal=(job, step_id, worker) if job else None,
+                    )
+                prompt = message
+                if validation_feedback:
+                    prompt += "\n\nFeedback on the previous answer: " + validation_feedback
+                output, executed, duration, metadata = await worker_executor.execute(
+                    worker, prompt, file_data, smart_context, timeout=100,
+                    execution_id=execution_id, recover=bool(previous)
+                )
+                artifact = validated_artifact(metadata.get("file"))
+                quality = None
+                if not executed:
+                    # The previous execution may have run before its connection failed.
+                    accepted = False
+                    validation_feedback = ""
+                    retry = False
+                elif "file" in metadata and artifact is None:
+                    accepted = False
+                    validation_feedback = "The worker returned an invalid file."
+                    retry = False
+                elif artifact:
+                    accepted, retry = True, False
+                elif output.strip():
+                    validation = await asyncio.to_thread(
+                        router.validator.validate_answer,
+                        validation_task or message, output, worker["agent_name"], has_file=False,
+                    )
+                    quality = validation["quality_score"]
+                    accepted = not validation["should_retry"] and quality >= 5
+                    validation_feedback = validation.get("reasoning", "Improve the answer.")
+                    retry = not accepted and attempt == 1
+                else:
+                    accepted, retry = False, False
 
-            store_execution_result(task_id, worker['agent_id'], response_text, success, duration)
-        else:
-            print("   🧠 No worker available — master answering directly")
-            # answer_directly() calls Groq (blocking SDK) — offload to thread pool
-            response_text = await asyncio.to_thread(
-                router.answer_directly, message, history, summary_context
-            )
-            worker_name   = "Master-Controller"
-            success       = True
-            duration      = 0.0
-            extra_data    = {}
-
-        # Stage 4: Validation
-        print("\n📍 Stage 4: Answer Validation")
-
-        has_file = bool(extra_data and "file" in extra_data)
-
-        # ── Fast-pass: worker already approved itself OR file was generated ──
-        # Never retry when a file was successfully produced — the user just wants their file.
-        if extra_data.get("validation_passed") is True:
-            print("   ✅ Worker pre-approved (validation_passed=True) — skipping validator")
-            extra_data["validation_passed"] = True
-            break
-
-        if has_file:
-            print("   ✅ File attachment detected — auto-approving (10/10)")
-            extra_data["validation_passed"] = True
-            break
-        # ─────────────────────────────────────────────────────────────────────
-
-        # Validate against the step-specific sub-prompt (validation_task) when available.
-        # This prevents a Coding step being penalized for "not generating a PDF"
-        # when it was only asked to write code.
-        task_for_validation = validation_task if validation_task else message
-        if extra_data.get("image_description"):
-            task_for_validation = (
-                f"[The attached image shows/contains: {extra_data['image_description']}]\n\n"
-                f"User task: {task_for_validation}"
-            )
-            print(f"   🖼️  Image context injected into validator: {extra_data['image_description'][:80]}...")
-
-        validation = router.validator.validate_answer(task_for_validation, response_text, worker_name, has_file=has_file)
-
-        quality = validation['quality_score']
-        print(f"   Quality: {quality}/10 | Retry: {validation['should_retry']}")
-
-
-        router.log_result(worker_name, step_type, success, duration, quality)
-
-        if validation.get("should_retry", False) or quality < 5:
-            print(f"   ⚠️  Quality below threshold or AI requests retry — retrying")
-            extra_data["validation_passed"] = False
-            last_validation_reason = validation.get("reasoning", "Low quality score")
-        else:
-            print("   ✅ Quality accepted")
-            extra_data["validation_passed"] = True
-            break
-
-    total_step = time.time() - start_time
-    status_icon = "✅" if success else "❌"
-    print(f"\n{status_icon} {task_label} task completed by {worker_name} in {total_step:.2f}s")
-    print(f"{'='*60}")
-    return response_text, extra_data
+                result = {"validation_passed": accepted, "task_id": task_id}
+                if accepted and artifact:
+                    result["file"] = artifact
+                failure = ("Unable to confirm the previous execution. Review before retrying."
+                           if previous else "The worker could not produce a validated result.")
+                reply = (output if accepted else failure, result)
+                journal = (job, step_id, None if retry else reply, validation_feedback) if job else None
+                await asyncio.to_thread(
+                    store_execution_result, task_id, worker["agent_id"], output,
+                    accepted, duration, validation_feedback if not accepted else None,
+                    finalize=not retry, journal=journal,
+                )
+                router.log_result(worker["agent_name"], step_type, accepted, duration, quality)
+                state["worker"] = None
+                if not retry:
+                    return reply
+    except DispatchUnavailable as exc:
+        await asyncio.to_thread(set_task_status, task_id, "failed")
+        return str(exc), {"validation_passed": False, "task_id": task_id}
+    except asyncio.CancelledError:
+        if not job:
+            await asyncio.to_thread(set_task_status, task_id, "cancelled")
+        raise
+    except Exception:
+        await asyncio.to_thread(set_task_status, task_id, "failed")
+        raise
 
 
 # =============================================================================
@@ -1058,71 +1110,37 @@ async def execute_multi_step(
     history: List[Dict],
     conversation_id: str,
     user_id: str,
-    summary_context: str = ""
+    summary_context: str = "", *, job=None
 ) -> tuple:
-    """Chain multiple single-step executions, feeding each result into the next."""
-    steps            = task_plan["steps"]
-    accumulated_ctx  = file_context
-    final_response   = ""
-    final_extra_data = {}
+    """Execute the plan and pass only declared prerequisite outputs to each step."""
+    steps = task_plan.get("graph")
+    if not steps:
+        prompts = task_plan.get("step_prompts", {})
+        steps = [
+            Step(str(i), capability, prompts.get(capability, message), (str(i - 1),) if i else ())
+            for i, capability in enumerate(task_plan["steps"])
+        ]
 
-    print(f"\n{'='*60}")
-    print(f"🎯 MULTI-STEP: {' → '.join(steps)}")
-    print(f"{'='*60}")
-
-    for i, step_type in enumerate(steps):
-        print(f"\n{'─'*60}")
-        print(f"📍 STEP {i + 1}/{len(steps)}: {step_type.upper()}")
-        print(f"{'─'*60}")
-
-        # Extract the specific instruction for this worker generated by the planner
-        step_prompts = task_plan.get("step_prompts", {})
-        sub_prompt = step_prompts.get(step_type, message)
-
-        if i == 0:
-            step_message = (
-                f"You are step 1 of a multi-step pipeline.\n"
-                f"Your specific task: {sub_prompt}\n\n"
-                f"(For context, the user's overall request was: {message})"
-            )
-        else:
-            prev_ctx = final_response[:3000]
-            truncated = len(final_response) > 3000
-            step_message = (
-                f"You are step {i + 1} of a multi-step pipeline.\n"
-                f"Your specific task: {sub_prompt}\n\n"
-                f"Previous steps output (use this data to complete your task):\n"
-                f"{prev_ctx}{'...[truncated]' if truncated else ''}\n\n"
-                f"(For context, the user's overall request was: {message})"
-            )
-
-        step_response, step_extra = await execute_single_step(
-            step_type, step_message, file_data,
-            accumulated_ctx, history, conversation_id, user_id, summary_context,
-            validation_task=sub_prompt   # validator grades this step against its own sub-prompt
+    async def execute(step, inputs):
+        previous = "\n\n".join(f"Step {key}:\n{value[:3000]}" for key, value in inputs.items())
+        prompt = f"Your specific task: {step.prompt}\n\nOverall request: {message}"
+        if previous:
+            prompt += f"\n\nPrerequisite outputs:\n{previous}"
+        return await execute_single_step(
+            step.capability, prompt, file_data, file_context, history, conversation_id,
+            user_id, summary_context, validation_task=step.prompt, job=job, step_id=step.id,
         )
 
-        if i == 0:
-            final_response   = step_response
-            final_extra_data = step_extra
-        else:
-            final_response   = f"{final_response}\n\n---\n\n{step_response}"
-            if step_extra:
-                vp = final_extra_data.get("validation_passed", True) and step_extra.get("validation_passed", True)
-                final_extra_data.update(step_extra)
-                final_extra_data["validation_passed"] = vp
-
-        accumulated_ctx += f"\n\nStep {i + 1} ({step_type}):\n{step_response[:2000]}"
-
-        if not router.planner.should_continue_to_next_step(i, len(steps), step_response):
-            print(f"\n⚠️  Halting after step {i + 1} (step indicated failure)")
-            break
-
-    print(f"\n{'='*60}")
-    print("✅ Multi-step complete")
-    print(f"{'='*60}")
-
-    return final_response, final_extra_data
+    results = await run_steps(steps, execute)
+    response = "\n\n---\n\n".join(output for output, _ in results if output)
+    passed = all(metadata.get("validation_passed") is True for _, metadata in results)
+    extra = {"validation_passed": passed}
+    artifacts = [metadata["file"] for _, metadata in results if "file" in metadata]
+    if passed and artifacts:
+        extra["file"] = artifacts[-1]
+        if len(artifacts) > 1:
+            extra["files"] = artifacts
+    return response, extra
 
 
 # =============================================================================
@@ -1142,15 +1160,6 @@ def register_agent_endpoint(data: dict):
         )
         log_system_event("info", f"Agent {data.get('agent_name')} registered (id={agent_id})")
 
-        # ── Register with AgentQueueManager ──────────────────────────────────
-        # capability can be a single string OR a list (future-proof).
-        # e.g. {"capability": "coding"} or {"capability": ["coding", "general"]}
-        if router:
-            raw_caps = data.get('capability', 'general')
-            caps = raw_caps if isinstance(raw_caps, list) else [raw_caps]
-            router.task_queue.register_agent(data.get('agent_name'), caps)
-        # ─────────────────────────────────────────────────────────────────────
-
         print(f"✅ Registered: {data.get('agent_name')} (id={agent_id})")
         return {"agent_id": agent_id, "message": f"Agent {data.get('agent_name')} registered"}
     except Exception as e:
@@ -1161,23 +1170,23 @@ def register_agent_endpoint(data: dict):
 @app.post("/agent_heartbeat")
 def agent_heartbeat_endpoint(data: dict):
     """Receive periodic heartbeat from an agent."""
-    try:
-        agent_name = data.get('agent_name')
-        status     = data.get('status', 'idle')
-        update_agent_heartbeat(agent_name, status, data.get('hardware_stats', {}))
-        if router:
-            router.health_monitor.update_heartbeat(agent_name, status)
-        return {"message": "Heartbeat received"}
-    except Exception as e:
-        return {"error": str(e)}
+    agent_name = data.get("agent_name")
+    status = data.get("status", "idle")
+    if not isinstance(agent_name, str) or not agent_name or status not in ("idle", "busy", "failed"):
+        raise HTTPException(422, "Invalid worker heartbeat")
+    if not update_agent_heartbeat(agent_name, status, data.get("hardware_stats", {})):
+        raise HTTPException(404, "Worker needs to register again")
+    if router:
+        router.health_monitor.update_heartbeat(agent_name, status)
+    return {"message": "Heartbeat received"}
 
 
 @app.get("/list_workers")
-def list_workers():
+async def list_workers():
     """List all workers and system stats."""
     try:
         return {
-            "system": get_system_stats(),
+            "system": await asyncio.to_thread(get_system_stats),
             "router_stats": router.worker_stats if router else {},
             "validation_stats": router.validator.get_validation_stats() if router else {},
             "queue_stats": router.task_queue.get_queue_stats() if router else {},
@@ -1208,7 +1217,7 @@ def health_check():
 
 
 @app.get("/diagnostics")
-def get_diagnostics():
+async def get_diagnostics():
     """Comprehensive diagnostics — performance, health, cache, validation."""
     try:
         if not router:
@@ -1257,12 +1266,15 @@ def clear_cache():
 @app.post("/store_file")
 def store_file(data: dict):
     """Store a generated file to disk for later download."""
-    file_id = f"file_{int(time.time())}_{abs(hash(data.get('filename', ''))) % 10000}"
+    artifact = validated_artifact(data)
+    if artifact is None:
+        raise HTTPException(422, "Invalid artifact")
+    file_id = f"file_{uuid.uuid4().hex}"
     _file_storage.store(
         file_id,
-        data.get("content", ""),
-        data.get("filename", "unknown"),
-        data.get("mime_type", "application/octet-stream")
+        artifact["content"],
+        artifact["filename"],
+        artifact["mime_type"],
     )
     return {"file_id": file_id, "filename": data.get("filename")}
 
@@ -1282,8 +1294,8 @@ def download_file(file_id: str):
 
 
 @app.get("/queue/stats")
-def queue_stats():
-    """AgentQueueManager status — one section per capability queue."""
+async def queue_stats():
+    """Return waiting and executing steps by capability."""
     if not router:
         return {"error": "Router not initialized"}
     return router.task_queue.get_queue_stats()

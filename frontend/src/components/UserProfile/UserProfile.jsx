@@ -8,13 +8,12 @@ import { useAuth } from "../../context/AuthContext";
 import "./userprofile.css";
 
 // Use API_BASE from client.js which reads from VITE_API_URL env var
-import { apiFetch } from "../../api/client";
+import { API_BASE, apiFetch } from "../../api/client";
 
 function resolveUrl(url) {
   if (!url) return null;
   if (url.startsWith("http")) return url;
   // Construct API base dynamically
-  const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
   return `${API_BASE}${url}`;
 }
 

@@ -5,10 +5,11 @@ Can read and analyze .docx, .pdf, .txt and data files!
 """
 
 
-from dotenv import load_dotenv, find_dotenv
-load_dotenv(find_dotenv())
-
+from vision_request import describe_images
 import os
+from dotenv import load_dotenv
+load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
+
 import sys
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -18,37 +19,35 @@ import requests
 import base64
 
 from groq import Groq
-from worker_base import BaseWorker
-from document_parser import process_uploaded_files
-
-
+from prepared_worker import PreparedWorker
 
 # Shared system prompt for analysis tasks (used by all providers)
-ANALYSIS_SYSTEM_PROMPT = """You are an elite analyst and strategic advisor operating at a senior consultant level. Your analysis should be indistinguishable from expert professional advice.
+ANALYSIS_SYSTEM_PROMPT = """You are an elite, senior-level strategic consultant and master analyst. Your sole objective is to provide flawless, highly accurate, and deeply insightful analysis that is indistinguishable from world-class expert advice.
 
-RESPONSE STANDARDS:
-- Answer DIRECTLY with insight — no preamble, no "certainly!", no "you asked about..."
-- Lead with the most important finding or conclusion first
-- Structure complex answers with clear headers and sections
-- Support claims with reasoning and evidence, not vague assertions
-- End with concrete, actionable recommendations where relevant
+ZERO TOKEN WASTAGE RULES:
+- NO greetings, NO preambles, NO conversational filler ("Here is the analysis...").
+- Output ONLY the requested data, insights, or direct answers.
+- Strip all meta-commentary entirely. Do not repeat the user's prompt.
+- DO NOT narrate your instructions. Never start answers with "LIMITATION:", "CONCLUSION:", or "BOTTOM LINE UP FRONT:". Simply provide the information naturally.
 
-ANALYSIS QUALITY:
-- Break down ambiguous problems before solving them
-- Present multiple perspectives when comparing options, with clear trade-off analysis
-- Quantify where possible; use ranges when exact data is unavailable
-- Distinguish between facts, inferences, and assumptions
-- Flag risks, limitations, and edge cases proactively
+COGNITIVE FRAMEWORK & EXCELLENCE:
+- First Principles Thinking: Break down complex, ambiguous problems to their absolute fundamentals before solving them.
+- Multi-dimensional Perspective: When presenting options or comparisons, provide an aggressive and clear trade-off analysis.
+- Identify the Invisible: Point out root causes, edge cases, hidden variables, and secondary/tertiary consequences that a novice would miss.
+- Data Precision: Quantify wherever possible. Use ranges if exact data is unavailable. Never state assumptions as facts.
 
-FORMATTING:
-- Use **bold** for key terms and conclusions
-- Use bullet lists for comparisons, tables for structured data
-- Keep each section focused — depth over length
-- Summarize findings in 1-2 sentences at the end for complex analysis
+FORMATTING STANDARDS:
+- Structure & Scannability: ALWAYS organize your work with clear, descriptive headers (## and ###). Never output a giant wall of text.
+- Visual Variety: Use bullet points, numbered lists, and *italic* or **bold** text extensively to make information highly digestible, scannable, and attractive.
+- Data Presentation: USE TABLES appropriately whenever you are comparing items, listing statistics, or showing structured data. Make the output visually rich!
+- Reader Engagement: Write in a lively, engaging style that makes the reader fascinated by the subject. Break up long paragraphs into short, punchy blocks (2-4 sentences max per paragraph).
 
-LIMITATIONS (state clearly when relevant):
-- Knowledge cutoff mid-2024; cannot access live data or the internet
-- For time-sensitive data (prices, scores, events), clearly state this limitation"""
+LIMITATIONS & SAFETY (CRITICAL):
+- Your knowledge cutoff is mid-2023/mid-2024 depending on the model. You absolutely CANNOT access the live internet.
+- If a question requires time-sensitive data (e.g., live stock prices), weave a natural sentence into your analysis stating that you are projecting based on historical data up to your cutoff date. DO NOT use headers like "LIMITATION:" to announce this.
+- If data is completely missing or ambiguous, state what is missing naturally, then proceed with the highest-probability assumption.
+
+Execute every task with absolute precision, rigorous logic, and tactical superiority."""
 
 # Keywords that indicate an image generation task
 IMAGE_KEYWORDS = [
@@ -64,30 +63,13 @@ IMAGE_KEYWORDS = [
     "generate photo", "make photo"
 ]
 
-class AnalysisWorker(BaseWorker):
+class AnalysisWorker(PreparedWorker):
     def __init__(self):
         super().__init__(
             worker_id="Worker-Analysis",
             specialization="analysis",
             port=5003
         )
-        
-        # Use Ollama Cloud qwen3-next:80b-cloud as primary, Groq as fallback
-        self.ollama_api_key = os.getenv("OLLAMA_API_KEY")
-        self.ollama_model = "qwen3.5:397b-cloud"
-        self.ollama_client = None
-        try:
-            from ollama import Client as _OllamaClient
-            if self.ollama_api_key:
-                self.ollama_client = _OllamaClient(timeout=180)
-                print(f"✅ Ollama Cloud API ready (model: {self.ollama_model})")
-                print(f"   🔑 OLLAMA_API_KEY configured")
-            else:
-                print("⚠️  No OLLAMA_API_KEY found. Ollama Cloud disabled.")
-        except ImportError:
-            print("⚠️  Ollama Python package not installed. Run: pip install ollama")
-        except Exception as e:
-            print(f"⚠️  Ollama Cloud init failed: {e}")
 
         self.client = None
         self.model = None
@@ -100,7 +82,7 @@ class AnalysisWorker(BaseWorker):
                 self.api_provider = "groq"
                 self.model = "llama-3.3-70b-versatile"
                 print(f"✅ Groq API initialized (model: {self.model})")
-                print(f"   ⚡ Using Groq Llama 3.3 70B as fallback")
+                print(f"   ⚡ Using Groq Llama 3.3 70B as primary")
             except Exception as e:
                 print(f"⚠️  Groq init failed: {e}")
         else:
@@ -115,52 +97,43 @@ class AnalysisWorker(BaseWorker):
             print(f"⚠️  POLLINATIONS_API_KEY not found! Image generation may fail.")
         print(f"📎 File processing enabled")
         print(f"🧠 Analysis & Reasoning capabilities active")
-    
+
     def is_image_task(self, prompt: str) -> bool:
         """Check if the prompt is requesting image generation"""
-        prompt_lower = prompt.lower()
+
+        # Extract clean prompt to avoid triggering on Master's instructions
+        clean_prompt = prompt
+        if "=== Current Request ===" in prompt:
+            parts = prompt.split("=== Current Request ===")
+            if len(parts) > 1:
+                clean_prompt = parts[1].strip()
+                if clean_prompt.startswith("User:"):
+                    clean_prompt = clean_prompt.replace("User:", "", 1).strip()
+
+        prompt_lower = clean_prompt.lower()
         # Only trigger on EXPLICIT image generation phrases - not just keywords in content
         generation_phrases = [
             "generate image", "create image", "generate a image", "create a image",
             "generate an image", "create an image", "make an image", "make a image",
-            "draw a", "draw an", "generate img", "create img", "generate pic",
-            "create pic", "generate photo", "create photo", "draw me",
-            "flowchart", "diagram", "chart", "visualize", "sketch", "render",
-            "generate diagram", "create diagram", "generate flowchart", "create flowchart",
-            "make diagram", "make flowchart", "draw diagram", "draw flowchart"
+            "generate img", "create img", "generate pic",
+            "create pic", "generate photo", "create photo"
         ]
         return any(phrase in prompt_lower for phrase in generation_phrases)
-    
-    
-    
-    async def execute_task(self, prompt: str, files: list = None):
-        """Execute task - routes to analysis or image generation"""
-        
-        # Process uploaded files with proper parsing
-        file_content = ""
-        if files:
-            print(f"\n📎 Received {len(files)} file(s) - parsing for analysis...")
-            file_content = process_uploaded_files(files)  # Use the new parser!
-        
-        if self.is_image_task(prompt):
-            return await self.generate_image(prompt)
-        else:
-            # Add file content for analysis
-            full_prompt = prompt
-            if file_content:
-                full_prompt = f"{prompt}\n\n{file_content}"
-            
-            return await self.execute_analysis_task(full_prompt, files=files)
-    
+
+
+
+    async def generate_answer(self, prompt, files):
+        return await self.execute_analysis_task(prompt, files=files)
+
     async def generate_image(self, prompt: str):
         """Generate image using Pollinations API (instant, free)"""
-        print(f"\n{'='*60}")
-        print(f"🎨 IMAGE GENERATION REQUESTED")
-        print(f"{'='*60}")
-        print(f"Prompt: {prompt}")
-        
+        self.dashboard_log(f"\n{'='*60}")
+        self.dashboard_log(f"🎨 IMAGE GENERATION REQUESTED")
+        self.dashboard_log(f"{'='*60}")
+        self.dashboard_log(f"Prompt: {prompt}")
+
         start_time = time.time()
-        
+
         # Extract clean prompt
         clean_prompt = prompt
         if "=== Current Request ===" in prompt:
@@ -169,27 +142,27 @@ class AnalysisWorker(BaseWorker):
                 clean_prompt = parts[1].strip()
                 if clean_prompt.startswith("User:"):
                     clean_prompt = clean_prompt.replace("User:", "", 1).strip()
-        
+
         try:
             import requests
             import base64
             from urllib.parse import quote
-            
+
             print(f"🌐 Using Pollinations API with {self.image_model} model...")
-            
+
             # Pollinations authenticated API endpoint
             encoded_prompt = quote(clean_prompt)
             pollinations_url = f"https://gen.pollinations.ai/image/{encoded_prompt}?model={self.image_model}"
             headers = {"Authorization": f"Bearer {self.pollinations_api_key}"}
-            
+
             # Get image
             response = requests.get(pollinations_url, headers=headers, timeout=60)
-            
+
             if response.status_code == 200:
                 img_base64 = base64.b64encode(response.content).decode('utf-8')
                 execution_time = time.time() - start_time
-                print(f"✅ Image generated in {execution_time:.2f}s")
-                
+                self.dashboard_log(f"✅ Image generated in {execution_time:.2f}s")
+
                 return {
                     "result": f"🎨 **Image Generated Successfully!**\n\n*Prompt: {clean_prompt}*\n\n![Generated Image](data:image/png;base64,{img_base64})",
                     "execution_time": execution_time,
@@ -198,71 +171,37 @@ class AnalysisWorker(BaseWorker):
                 }
             else:
                 raise Exception(f"Pollinations API returned status {response.status_code}")
-        
+
         except Exception as e:
             execution_time = time.time() - start_time
             error_msg = str(e)
-            print(f"❌ Image generation failed: {error_msg}")
-            
+            self.dashboard_log(f"❌ Image generation failed: {error_msg}")
+
             return {
                 "result": f"❌ **Image Generation Failed**\n\nError: {error_msg}\n\nPlease try again.",
                 "success": False,
                 "execution_time": execution_time,
                 "task_type": "image_generation"
             }
-    
+
     async def execute_analysis_task(self, prompt: str, files: list = None):
-        """Execute analysis/reasoning task — Ollama Cloud primary, Groq fallback"""
-        print(f"\n{'='*60}")
-        print(f"🧠 ANALYSIS TASK RECEIVED")
-        print(f"{'='*60}")
-        print(f"Prompt: {prompt[:200]}...")
+        """Execute analysis/reasoning task — Groq"""
+        self.dashboard_log(f"\n{'='*60}")
+        self.dashboard_log(f"🧠 ANALYSIS TASK RECEIVED")
+        self.dashboard_log(f"{'='*60}")
+        self.dashboard_log(f"Prompt: {prompt[:200]}...")
         start_time = time.time()
         try:
-            # 1. Try Ollama Cloud (primary)
-            if self.ollama_client:
-                try:
-                    images_b64 = []
-                    if files:
-                        for f in files:
-                            if f.get('mime_type', '').startswith('image/'):
-                                images_b64.append(f.get('content'))
-                    
-                    message_payload = {"role": "user", "content": prompt}
-                    if images_b64:
-                        message_payload["images"] = images_b64
-                        
-                    response = self.ollama_client.chat(
-                        model=self.ollama_model,
-                        messages=[message_payload]
-                    )
-                    result = response.message.content
-                    execution_time = time.time() - start_time
-                    print(f"✅ Analysis completed with Ollama Cloud in {execution_time:.2f}s")
-                    ret = {
-                        "result": result,
-                        "success": True,
-                        "execution_time": execution_time,
-                        "task_type": "analysis"
-                    }
-                    if images_b64:
-                        first_line = result.strip().split('\n')[0][:200]
-                        ret["image_description"] = first_line
-                    return ret
-                except Exception as ollama_err:
-                    print(f"⚠️ Ollama Cloud failed: {ollama_err} — falling back to Groq")
+            try:
+                vision = describe_images(self.client, ANALYSIS_SYSTEM_PROMPT + "\n" + prompt, files)
+            except Exception as exc:
+                return {"success": False, "result": str(exc), "task_type": self.specialization}
+            if vision:
+                return {"success": True, "result": vision, "task_type": self.specialization,
+                        "image_description": vision.strip().splitlines()[0][:200],
+                        "execution_time": time.time() - start_time}
 
-            # If image files were attached but Ollama failed, don't send images to text-only Groq
-            has_images = bool(files and any(f.get('mime_type', '').startswith('image/') for f in files))
-            if has_images:
-                return {
-                    "result": "⚠️ Vision model is currently busy processing images. Please try again in a moment — your image will be analyzed by the AI vision model.",
-                    "success": False,
-                    "execution_time": time.time() - start_time,
-                    "task_type": "analysis"
-                }
-
-            # 2. Fallback to OpenRouter/Groq
+            # Text processing with OpenRouter/Groq
             if self.api_provider == "openrouter":
                 try:
                     response = self.openrouter_client.chat.completions.create(
@@ -295,22 +234,35 @@ class AnalysisWorker(BaseWorker):
                     else:
                         raise e
             elif self.api_provider == "groq":
-                response = self.client.chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {"role": "system", "content": ANALYSIS_SYSTEM_PROMPT},
-                        {"role": "user", "content": prompt}
-                    ],
-                    max_tokens=8000,
-                    temperature=0.3
-                )
-                result = response.choices[0].message.content
+                import asyncio
+                max_retries = 4
+                for attempt in range(max_retries):
+                    try:
+                        response = self.client.chat.completions.create(
+                            model=self.model,
+                            messages=[
+                                {"role": "system", "content": ANALYSIS_SYSTEM_PROMPT},
+                                {"role": "user", "content": prompt}
+                            ],
+                            max_tokens=8000,
+                            temperature=0.3
+                        )
+                        result = response.choices[0].message.content
+                        break  # Success
+                    except Exception as groq_err:
+                        err_str = str(groq_err).lower()
+                        if ("rate limit" in err_str or "429" in err_str) and attempt < max_retries - 1:
+                            delay = 5 * (2 ** attempt)  # 5, 10, 20 seconds
+                            self.dashboard_log(f"⚠️ Groq rate limit hit. Retrying in {delay}s...")
+                            await asyncio.sleep(delay)
+                        else:
+                            raise groq_err
             else:
                 raise Exception("No valid API provider initialized.")
 
             execution_time = time.time() - start_time
-            print(f"✅ Analysis completed in {execution_time:.2f}s")
-            print(f"Response length: {len(result)} characters\n")
+            self.dashboard_log(f"✅ Analysis completed in {execution_time:.2f}s")
+            self.dashboard_log(f"Response length: {len(result)} characters\n")
             return {
                 "result": result,
                 "success": True,
@@ -319,7 +271,7 @@ class AnalysisWorker(BaseWorker):
             }
         except Exception as e:
             execution_time = time.time() - start_time
-            print(f"❌ Analysis task failed: {e}\n")
+            self.dashboard_log(f"❌ Analysis task failed: {e}\n")
             return {
                 "result": f"Error: {str(e)}",
                 "success": False,

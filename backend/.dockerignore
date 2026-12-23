@@ -1,0 +1,13 @@
+.env
+.env.*
+*.env
+venv/
+.venv/
+**/__pycache__/
+*.pyc
+logs/
+*.log
+static/
+.receipts/
+master_controller/cache.json
+master_controller/performance_metrics.json

@@ -1,0 +1,90 @@
+name: EVE Worker CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ENV: development
+      GROQ_API_KEY: unused-ci-placeholder
+      INTERNAL_API_KEY: ci-loopback-only
+      SECRET_KEY: ci-loopback-only
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reject tracked environment files and legacy distribution archive
+        run: |
+          if git ls-files | grep -E '(^|/)\.env($|\.)|^eve-code\.zip$' | grep -vE '/?\.env\.example$'; then
+            echo "Remove private environment files or the legacy archive before publishing."
+            exit 1
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: python -m pip install -r backend/requirements.txt && python -m pip check
+      - name: Prepare disposable PostgreSQL binaries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16
+          test -x /usr/lib/postgresql/16/bin/initdb
+          echo "EVE_TEST_PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
+      - name: Run all backend tests including process crashes and recovery
+        run: |
+          python -B - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.discover("backend/tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.testsRun or result.skipped or not result.wasSuccessful():
+              raise SystemExit("Missing, skipped or failing backend tests")
+          PY
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+        env:
+          VITE_API_URL: http://127.0.0.1:5179
+      - name: Check progress, refresh, cancellation and downloads in Chrome
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ui" --ignore-scripts --no-audit playwright-core@1.55.0
+          export NODE_PATH="$RUNNER_TEMP/ui/node_modules"
+          export CHROME_BIN="$(command -v google-chrome)"
+          node tests/chat.mjs
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out the tested master release
+        uses: actions/checkout@v4
+        with:
+          repository: E-V-E-Engine/eve-system-master
+          ref: 4ace8b8699885d74a2cfa7786393cc7fdf038014
+          path: .ci-master
+          persist-credentials: false
+      - name: Check worker compatibility with the merged master
+        run: bash .github/ci/docker.sh

@@ -13,17 +13,19 @@ import sys
 _backend_root = Path(__file__).resolve().parent.parent
 _env_file = _backend_root / ".env"
 
-# Force reload - clear any existing vars first, then load
-load_dotenv(_env_file, override=True)
+load_dotenv(_env_file)
 
 sys.stdout.reconfigure(encoding='utf-8')
 
 
 
-SECRET_KEY = os.getenv("SECRET_KEY", "")
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
 if not SECRET_KEY:
-    print("\n⚠️  WARNING: SECRET_KEY not set in .env — using insecure default for development only!")
-    SECRET_KEY = "DEVELOPMENT_ONLY_KEY_CHANGE_ME"
+    if os.getenv("ENV", "development") != "development":
+        raise RuntimeError("Set SECRET_KEY before starting EVE")
+    import secrets
+    SECRET_KEY = secrets.token_urlsafe(48)
+    print("Development session key generated. Set SECRET_KEY to keep sessions across restarts.")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 hours
 

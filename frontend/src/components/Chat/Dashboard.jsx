@@ -1,7 +1,9 @@
+import { API_BASE } from "../../api/client";
 import React from "react";
 import { Link } from "react-router-dom";
 import { useRef, useEffect, useState, useCallback, useMemo } from "react";
-import "./Dashboard.css";
+import { createPortal } from "react-dom";
+import "./dashboard.css";
 import {
   Send,
   Paperclip,
@@ -16,7 +18,8 @@ import {
   MessageSquareHeart,
   Star,
   ChevronDown,
-  RotateCcw,
+  RefreshCw,
+  Download,
 } from "lucide-react";
 import { Button } from "../ui/Button";
 import { ScrollArea } from "../ui/Scroll-area";
@@ -37,8 +40,7 @@ import {
 } from "../ui/Sheet";
 
 import { useAuth } from "../../context/AuthContext";
-import { useChat, formatConversationDate } from "../../context/ChatContext";
-import { API_BASE } from "../../api/client";
+import { useChat } from "../../context/ChatContext";
 
 const welcomeMessages = [
   "Ready to orchestrate intelligence?",
@@ -53,6 +55,7 @@ const welcomeMessages = [
   "Your orchestration engine is ready",
 ];
 
+// Greetings used when we know the user's name
 const namedGreetings = [
   (name) => `Welcome back, ${name}.`,
   (name) => `Good to see you again, ${name}.`,
@@ -63,6 +66,7 @@ const namedGreetings = [
   (name) => `What can I help you with today, ${name}?`,
 ];
 
+// Greetings used when the profile has no name set
 const anonymousGreetings = [
   "Welcome back! Ready to orchestrate intelligence?",
   "Good to see you. What task can I distribute today?",
@@ -114,7 +118,7 @@ function CopyButton({ text, className = "" }) {
       await navigator.clipboard.writeText(text);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    } catch (_) {}
+    } catch (_) { }
   };
   return (
     <button
@@ -320,43 +324,24 @@ function resolveAvatarUrl(url) {
   return `${API_BASE}${url}`;
 }
 
-// ── Resend button ──────────────────────────────────────────────────────────
-function ResendButton({ onResend }) {
-  const [resending, setResending] = useState(false);
-
-  const handleResend = async () => {
-    setResending(true);
-    try {
-      await onResend();
-    } finally {
-      // small delay so the spin is visible even on fast responses
-      setTimeout(() => setResending(false), 600);
-    }
-  };
-
-  return (
-    <button
-      className="resend-btn"
-      onClick={handleResend}
-      disabled={resending}
-      title="Resend message"
-    >
-      <RotateCcw size={13} className={resending ? "spin" : ""} />
-    </button>
-  );
-}
-
-function MessageBubble({ message, conversationId, userAvatarUrl, onResend }) {
+function MessageBubble({ message, conversationId, userAvatarUrl, onRetry }) {
   const isUser = message.type === "user";
   const isError = message.type === "error";
   const content = message.content ?? "";
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
+  // Detect actual image responses — only:
+  // 1. Markdown image syntax  ![alt](url)
+  // 2. Pollinations.ai URL that is the primary/only content (not buried in text)
+  // 3. data:image base64 URIs
+  // This avoids treating text reports that mention https:// links as image messages.
   const urlMatch =
     content.match(/!\[.*?\]\((data:image\/[^)]+)\)/) ||
-    content.match(/(https?:\/\/[^\s]+\.(png|jpg|jpeg|gif|webp)[^\s]*)/i) ||
+    content.match(/!\[.*?\]\((https?:\/\/[^\s)]+)\)/) ||
     (content.includes("pollinations.ai") &&
-      content.match(/(https?:\/\/[^\s]+)/));
+      // Only match if the URL appears within the first 200 chars (i.e. it IS the response, not a citation)
+      content.slice(0, 200).match(/(https?:\/\/[^\s]+pollinations[^\s]*)/));
   const imageUrl = urlMatch ? (urlMatch[1] ?? urlMatch[0]) : null;
 
   return (
@@ -371,41 +356,73 @@ function MessageBubble({ message, conversationId, userAvatarUrl, onResend }) {
             </div>
           )}
           <div className="message-bubble-wrapper">
-            <div className="message-bubble">
-              {imageUrl ? (
-                <div>
+            <div className={`message-bubble ${imageUrl ? 'message-bubble--image-only' : ''}`}>
+              {/* Display Image if generated */}
+              {!isUser && imageUrl && (
+                <div style={{ marginBottom: message.file ? "12px" : "0" }}>
                   <p className="image-label">Generated image:</p>
                   <img
                     src={imageUrl}
                     alt="Generated"
                     className="generated-image"
+                    onClick={() => setIsFullscreen(true)}
+                    role="button"
+                    tabIndex={0}
                     onError={(e) => {
                       e.target.style.display = "none";
                     }}
                   />
                 </div>
+              )}
+
+              {/* Display File Generation Text if present — hide ALL markdown when file attached */}
+              {!isUser && message.file ? (
+                <div style={{ padding: "8px 0" }}>
+                  <strong style={{ display: "block", marginBottom: "4px" }}>📄 Document Ready!</strong>
+                  <span style={{ color: "var(--text-muted, #888)", fontSize: "0.9em" }}>
+                    Your document has been generated. Click the card below to download.
+                  </span>
+                </div>
               ) : isUser ? (
                 <p style={{ whiteSpace: "pre-wrap", margin: 0 }}>{content}</p>
-              ) : (
+              ) : !imageUrl ? (
                 <MarkdownContent content={content} />
-              )}
-              {message.file && (
-                <button
-                  className="download-btn"
-                  onClick={() => downloadFile(message.file)}
+              ) : null}
+              {(message.files || (message.file ? [message.file] : [])).map((attachment, index) => (
+                <div
+                  key={index}
+                  className="file-attachment-card"
+                  onClick={() => downloadFile(attachment)}
+                  onKeyDown={e => { if (e.key === "Enter") downloadFile(attachment); }}
+                  role="button"
+                  tabIndex={0}
                 >
-                  <DownloadIcon /> {message.file.filename}
-                </button>
-              )}
+                  <div className="file-attachment-icon">
+                    <FileIcon style={{ width: 22, height: 22 }} />
+                  </div>
+                  <div className="file-attachment-info">
+                    <span className="file-attachment-name">{attachment.filename}</span>
+                    <span className="file-attachment-sub">Click to download document</span>
+                  </div>
+                  <div className="file-attachment-action">
+                    <DownloadIcon style={{ width: 18, height: 18 }} />
+                  </div>
+                </div>
+              ))}
               <span className="message-time">{message.timestamp}</span>
             </div>
             <div
               className={`message-actions ${isUser ? "message-actions--user" : "message-actions--ai"}`}
             >
               <CopyButton text={content} />
-              {/* Resend: always on user messages, always visible on errors */}
-              {(isUser || isError) && onResend && (
-                <ResendButton onResend={onResend} />
+              {isUser && onRetry && (
+                <button
+                  className="retry-trigger-btn"
+                  onClick={() => onRetry(message)}
+                  title="Retry this prompt"
+                >
+                  <RefreshCw size={13} />
+                </button>
               )}
               {!isUser && !isError && (
                 <button
@@ -414,6 +431,15 @@ function MessageBubble({ message, conversationId, userAvatarUrl, onResend }) {
                   title="Give feedback"
                 >
                   <MessageSquareHeart size={13} />
+                </button>
+              )}
+              {isError && onRetry && (
+                <button
+                  className="retry-trigger-btn"
+                  onClick={() => onRetry()}
+                  title="Retry request"
+                >
+                  <RefreshCw size={13} />
                 </button>
               )}
             </div>
@@ -448,6 +474,30 @@ function MessageBubble({ message, conversationId, userAvatarUrl, onResend }) {
           conversationId={conversationId}
         />
       )}
+      {isFullscreen && imageUrl && createPortal(
+        <div className="image-modal-overlay" onClick={() => setIsFullscreen(false)}>
+          <button
+            className="image-modal-download"
+            onClick={(e) => {
+              e.stopPropagation();
+              const a = document.createElement('a');
+              a.href = imageUrl;
+              a.download = `EVE_Generated_Image_${Date.now()}.png`;
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+            }}
+            title="Download Image"
+          >
+            <Download size={20} color="white" />
+          </button>
+          <button className="image-modal-close" onClick={() => setIsFullscreen(false)} title="Close">
+            <X size={24} color="white" />
+          </button>
+          <img src={imageUrl} alt="Enlarged generated" className="image-modal-content" onClick={(e) => e.stopPropagation()} />
+        </div>,
+        document.body
+      )}
     </>
   );
 }
@@ -458,12 +508,16 @@ export default function Dashboard() {
   const {
     messages,
     isLoading,
+    progress,
+    stopping,
+    cancelTask,
     hasStartedChat,
     conversations,
     conversationId,
     conversationsLoading,
     deletingIds,
     send,
+    retry,
     loadConversation,
     startNewConversation,
     removeConversation,
@@ -500,11 +554,13 @@ export default function Dashboard() {
 
   const userAvatarUrl = resolveAvatarUrl(profile?.pfp_url);
 
+
   useEffect(() => {
     document.body.classList.add("dashboard-active");
     return () => document.body.classList.remove("dashboard-active");
   }, []);
 
+  // Auto-resize textarea
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -512,11 +568,13 @@ export default function Dashboard() {
     el.style.height = el.scrollHeight + "px";
   }, [inputValue]);
 
+  // Scroll to bottom helper
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   }, []);
 
+  // Show/hide the scroll-to-bottom button based on scroll position
   useEffect(() => {
     if (!hasStartedChat) {
       setShowScrollBtn(false);
@@ -553,6 +611,7 @@ export default function Dashboard() {
   }, [messages, isLoading, hasStartedChat]);
 
   const handleFileChange = (e) => {
+    console.log("File change triggered with files:", e.target.files);
     setUploadedFiles((prev) => [...prev, ...Array.from(e.target.files)]);
     e.target.value = "";
   };
@@ -577,38 +636,11 @@ export default function Dashboard() {
     }
   };
 
-  // ── Resend handler: given a message, figure out the text to re-send ──────
-  const handleResend = useCallback(
-    (message) => {
-      if (isLoading) return;
-      let textToSend = "";
-
-      if (message.type === "user") {
-        // Strip the "📎 Files: ..." suffix that was appended for display
-        textToSend = message.content.replace(/\n\n📎 Files:.*$/s, "").trim();
-      } else if (message.type === "error") {
-        // Find the last user message before this error message
-        const errorIndex = messages.findIndex((m) => m.id === message.id);
-        for (let i = errorIndex - 1; i >= 0; i--) {
-          if (messages[i].type === "user") {
-            textToSend = messages[i].content
-              .replace(/\n\n📎 Files:.*$/s, "")
-              .trim();
-            break;
-          }
-        }
-      }
-
-      if (!textToSend) return;
-      userJustSentRef.current = true;
-      return send(textToSend, []);
-    },
-    [isLoading, messages, send],
-  );
-
   const handleLoadConversation = useCallback(
     async (convId) => {
       setConvLoading(true);
+      setUploadedFiles([]);          // clear any stale file chips
+      if (fileInputRef.current) fileInputRef.current.value = ""; // clear underlying input state
       try {
         await loadConversation(convId);
       } finally {
@@ -695,7 +727,7 @@ export default function Dashboard() {
                         <div className="history-item-title">
                           {conv.preview
                             ? conv.preview.slice(0, 48) +
-                              (conv.preview.length > 48 ? "…" : "")
+                            (conv.preview.length > 48 ? "…" : "")
                             : "New conversation"}
                         </div>
                         <button
@@ -710,9 +742,13 @@ export default function Dashboard() {
                           )}
                         </button>
                       </div>
-                      
                       <div className="history-item-meta">
-                        <span>{formatConversationDate(conv.last_updated)}</span>
+                        <span>
+                          {new Date(conv.last_updated).toLocaleDateString(
+                            "en-US",
+                            { month: "short", day: "numeric" },
+                          )}
+                        </span>
                         <span className="history-item-count">
                           {conv.message_count} messages
                         </span>
@@ -775,23 +811,9 @@ export default function Dashboard() {
                   message={msg}
                   conversationId={conversationId}
                   userAvatarUrl={userAvatarUrl}
-                  onResend={() => handleResend(msg)}
+                  onRetry={retry}
                 />
               ))}
-              {isLoading && (
-                <div className="message ai-message">
-                  <div className="message-content">
-                    <div className="message-avatar ai-avatar">
-                      <img src="/eve.jpeg" alt="EVE" className="avatar-eve" />
-                    </div>
-                    <div className="message-bubble loading-bubble">
-                      <span className="loading-dot" />
-                      <span className="loading-dot" />
-                      <span className="loading-dot" />
-                    </div>
-                  </div>
-                </div>
-              )}
               <div ref={messagesEndRef} />
             </div>
           </div>
@@ -831,21 +853,42 @@ export default function Dashboard() {
 
       {/* ── Input bar (fixed at bottom) ── */}
       <div className="input-area">
+        {isLoading && (
+          <section className="task-progress" aria-label="Task progress">
+            <div className="task-summary">
+              <Loader2 size={16} className="spin thinking-spinner" />
+              <strong role="status">
+                {progress?.offline ? (stopping ? "Retrying cancellation…" : "Reconnecting…")
+                  : stopping ? "Stopping task…"
+                  : !progress ? "Preparing your request…"
+                  : progress.execution_status === "queued" ? "Queued"
+                  : progress.steps?.length ? "Task progress" : "Finishing…"}
+              </strong>
+              <button type="button" className="task-stop" disabled={stopping} onClick={cancelTask}>
+                <span aria-hidden="true" /> Stop
+              </button>
+            </div>
+            {progress?.steps?.map(step => (
+              <div className="task-step" key={step.id}>
+                <span>{step.capability.replaceAll("_", " ")}</span>
+                <span>{step.worker || (step.status === "queued" ? "Waiting for worker" : "—")}</span>
+                <span data-state={step.status}>{step.status}</span>
+              </div>
+            ))}
+          </section>
+        )}
         <form onSubmit={handleSend} className="input-form">
           <input
+            id={`file-upload-${conversationId || "new"}`}
             ref={fileInputRef}
             type="file"
             multiple
             style={{ display: "none" }}
             onChange={handleFileChange}
           />
-          <button
-            type="button"
-            className="attach-btn"
-            onClick={() => fileInputRef.current?.click()}
-          >
+          <label htmlFor={`file-upload-${conversationId || "new"}`} className="attach-btn" style={{ cursor: 'pointer' }}>
             <Paperclip size={18} />
-          </button>
+          </label>
           <textarea
             ref={textareaRef}
             rows={1}
