@@ -15,7 +15,6 @@ from typing import Optional, List
 import httpx
 import uuid
 import os
-import json
 import asyncio
 from fastapi.concurrency import run_in_threadpool
 
@@ -30,9 +29,9 @@ from core.database import (
     get_active_master,
     get_all_masters,
     set_active_master,
-    store_message,
 )
 from core.config import INTERNAL_API_KEY
+from core import jobs
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
@@ -110,19 +109,24 @@ async def wait_for_master(master_urls: List[str], retries: int = 10, delay: floa
 @router.post("/message")
 async def send_message(
     message: str = Form(""),
+    request_id: Optional[uuid.UUID] = Form(None),
     conversation_id: Optional[str] = Form(None),
     files: List[UploadFile] = File(default=[]),
     current_user: dict = Depends(get_current_user),
 ):
     global _master_confirmed
     user_id = str(current_user["user_id"])
+    if not message.strip() and not any(file.filename for file in files):
+        raise HTTPException(status_code=422, detail="Enter a message or attach a file")
 
     # Auto-generate conversation_id if the frontend didn't send one
+    job_id = str(request_id or uuid.uuid4())
     if not conversation_id:
-        conversation_id = f"{user_id}_{uuid.uuid4().hex[:12]}"
+        conversation_id = f"{user_id}_{job_id}"
 
     def _db_init():
-        create_or_get_conversation(conversation_id, int(user_id))
+        if create_or_get_conversation(conversation_id, int(user_id)) is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
 
     # Fetch master URLs + create conversation record in parallel-ish
     _, master_urls = await asyncio.gather(
@@ -142,12 +146,15 @@ async def send_message(
         )
 
     ai_response = ""
+    execution_status = "completed"
+    extra_files = None
     extra_file = None
     master_success = False
 
     try:
-        async with httpx.AsyncClient(timeout=180.0) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=5.0)) as client:
             form_data = {
+                "request_id": job_id,
                 "user_id": user_id,
                 "message": message,
                 "conversation_id": conversation_id,
@@ -161,6 +168,7 @@ async def send_message(
                         ("files", (f.filename, content, f.content_type or "application/octet-stream"))
                     )
 
+            # master_urls already fetched above — reuse (no second DB query)
             last_error = None
 
             for master_url in master_urls:
@@ -175,35 +183,39 @@ async def send_message(
                     data = response.json()
 
                     ai_response = data.get("response", "")
+                    execution_status = data.get("execution_status", "completed")
                     extra_file = data.get("file")
+                    extra_files = data.get("files")
                     master_success = True
-
-                    # If this wasn't the first (active) master, promote it
-                    if master_url != master_urls[0]:
-                        print(f"🔄 Failover: {master_urls[0]} → {master_url}")
-                        def _promote():
-                            try:
-                                all_masters = get_all_masters()
-                                for m in all_masters:
-                                    if f"http://{m['host']}:{m['port']}" == master_url:
-                                        set_active_master(m['master_id'])
-                                        log_system_event("info", f"Failover: promoted {m['master_id']} to active")
-                                        break
-                            except Exception:
-                                pass
-                        await run_in_threadpool(_promote)
 
                     break  # success — stop trying other masters
 
-                except Exception as e:
+                except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                    # No connection was established. It is safe to try another master.
                     last_error = e
                     print(f"⚠️  Master {master_url} failed: {e}")
                     continue  # try next master
+                except httpx.HTTPStatusError as e:
+                    if e.response.status_code == 409:
+                        # A standby explicitly declined the request before execution.
+                        last_error = e
+                        continue
+                    raise
 
             if not master_success:
                 _master_confirmed = False
                 raise last_error or Exception("All masters unreachable")
 
+    except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ReadTimeout):
+        # A master may disconnect while another process takes over the saved job.
+        for _ in range(150):
+            row = await asyncio.to_thread(jobs.lookup, job_id, int(user_id))
+            if not row:
+                raise HTTPException(503, "Master disconnected before accepting this request")
+            if row["result"] is not None:
+                return JSONResponse(row["result"])
+            await asyncio.sleep(1)
+        raise HTTPException(504, f"Request {job_id} is still processing")
     except httpx.TimeoutException:
         _master_confirmed = False
         await run_in_threadpool(log_system_event, "error", "All master controllers timed out")
@@ -225,23 +237,34 @@ async def send_message(
                 "Make sure start_system.py has been run."
             ),
         )
+    finally:
+        pass
 
-    # ✅ Save the assistant message with file_data so it survives reload
-    if ai_response:
-        file_data_json = json.dumps(extra_file) if extra_file else None
-        await run_in_threadpool(
-            store_message,
-            conversation_id,
-            "assistant",
-            ai_response,
-            file_data_json,
-        )
-
-    payload = {"response": ai_response, "conversation_id": conversation_id}
+    payload = {"request_id": job_id, "response": ai_response, "conversation_id": conversation_id, "execution_status": execution_status}
+    if extra_files:
+        payload["files"] = extra_files
     if extra_file:
         payload["file"] = extra_file
 
     return JSONResponse(payload)
+
+
+@router.get("/jobs/{request_id}")
+def job_status(request_id: uuid.UUID, current_user: dict = Depends(get_current_user)):
+    row = jobs.progress(str(request_id), current_user["user_id"])
+    if not row:
+        raise HTTPException(404, "Job not found")
+    return row
+
+
+@router.post("/jobs/{request_id}/cancel")
+async def cancel_job(request_id: uuid.UUID, current_user: dict = Depends(get_current_user)):
+    result, workers = await asyncio.to_thread(jobs.cancel, str(request_id), current_user["user_id"])
+    if not result:
+        raise HTTPException(404, "Job not found")
+    await jobs.stop_workers(request_id, workers, _INTERNAL_HEADERS)
+    return result
+
 
 
 # ─── Fetch conversation history  ────────────────────────────────
@@ -252,68 +275,43 @@ def get_history(
     limit: int = 50,
     current_user: dict = Depends(get_current_user),
 ):
-    """
-    Return deduplicated message history for a conversation.
-
-    Uses a two-step dedup:
-    1. SQL: select the MINIMUM message_id for each (role, content) pair so
-       that if the master controller also stored the same message, only the
-       first DB row survives. Results are returned in chronological order.
-    2. Python: walk the ordered list and skip any message whose (role, content)
-       was already emitted — catches duplicates that differ only in timestamp.
-    """
+    """Return the latest owned messages, including repeated prompts with distinct outputs."""
     conn = get_connection()
     import json
     cur = conn.cursor()
     try:
         cur.execute(
             """
-            SELECT
-                MIN(message_id)  AS message_id,
-                role,
-                content,
-                MAX(file_data)   AS file_data,
-                MIN(timestamp)   AS timestamp
+            SELECT message_id, role, content, file_data, timestamp
             FROM messages
-            WHERE conversation_id = %s
-            GROUP BY role, content
-            ORDER BY MIN(message_id) ASC
+            WHERE conversation_id = %s AND EXISTS (
+                SELECT 1 FROM conversations c
+                WHERE c.conversation_id = messages.conversation_id AND c.user_id = %s
+            )
+            ORDER BY message_id DESC
             LIMIT %s
             """,
-            (conversation_id, limit),
+            (conversation_id, current_user["user_id"], max(1, min(limit, 100))),
         )
         rows = [dict(r) for r in cur.fetchall()]
     finally:
         cur.close()
         conn.close()
 
-    # Python-level guard: skip consecutive same-role duplicates
-    deduped = []
-    last_role = None
-    last_content = None
+    rows.reverse()
     for row in rows:
-        normalized = (row["content"] or "").strip()
-        if row["role"] == last_role and normalized == last_content:
-            continue
-
-        # Parse file_data JSON string back to dict for the frontend
-        file_data_str = row.get("file_data")
-        if file_data_str:
+        raw = row.pop("file_data", None)
+        if raw:
             try:
-                row["file"] = json.loads(file_data_str)
-            except Exception:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    row["files"] = parsed
+                    row["file"] = parsed[-1] if parsed else None
+                else:
+                    row["file"] = parsed
+            except (ValueError, TypeError):
                 row["file"] = None
-        else:
-            row["file"] = None
-
-        # Remove raw text column to keep response clean
-        row.pop("file_data", None)
-
-        deduped.append(row)
-        last_role = row["role"]
-        last_content = normalized
-
-    return {"conversation_id": conversation_id, "messages": deduped}
+    return {"conversation_id": conversation_id, "messages": rows}
 
 
 # ─── List sidebar conversations ───────────────────────────────────────────────

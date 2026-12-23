@@ -1,8 +1,8 @@
+import { API_BASE } from "../api/client";
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Code2, BookOpen, BarChart3, Terminal } from "lucide-react";
 
-const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 export default function AgentsHub() {
   const agents = [

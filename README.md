@@ -1,127 +1,42 @@
-# E.V.E. System 🤖
+# EVE worker
 
-> **Execution Versatility Engine** — AI-powered multi-worker system with distributed task processing
+Run a documentation, coding or analysis worker for [EVE master](https://github.com/E-V-E-Engine/eve-system-master). The default is the documentation worker. Each worker registers with the master, reports health, accepts authenticated tasks and records execution IDs in SQLite. The master owns the queue and deadlines. A worker-only installation needs no database password or browser session secret.
 
-## Architecture
+## Connect to a master
 
-<img src="./frontend/public/sysarc.png" height="400px" width="50
-0px">
+1. Start the master. Allow the worker to reach port 8001. If the master uses Docker, its default loopback binding must be changed to the trusted LAN interface for remote workers.
+2. Copy [backend/.env.example](backend/.env.example) to `backend/.env` on a fresh checkout. Preserve existing settings on upgrades. Set INTERNAL_API_KEY to the same **rotated** value as the master. Set GROQ_API_KEY for model calls. GROQ_VISION_MODEL is optional and enables sending images to that model. Provider requests may incur charges.
+3. Set MASTER_HOST to the master's reachable address and WORKER_HOST to this machine's address as seen from the master. Set EVE_MASTER_URL if the master uses a reverse proxy. For a Docker worker connecting to a native master on the same host, use host.docker.internal for MASTER_HOST. For LAN workers, set EVE_BIND_ADDRESS to the trusted worker interface and restrict incoming traffic to the master. Use a private network or encrypted tunnel.
+4. Use one launch method below. Open the master's chat in your browser to submit work. The worker's health endpoint reports a non-null agent_id once registration succeeds.
 
+| Role | Python EVE_WORKERS value | Docker service | Port |
+| --- | --- | --- | --- |
+| Documentation | documentation | doc-worker | 5002 |
+| Coding | coding | coding-worker | 5001 |
+| Analysis | analysis | analysis-worker | 5003 |
 
+## Docker Compose
 
-- **FastAPI Backend** — Auth, routing, user management, smart master discovery (Port 8000)
-- **Master Controller** — AI task planning, context memory, worker coordination (Port 8001 active, 8002 standby)
-- **Coding Worker** — Code generation, debugging, algorithms (Port 5001)
-- **Documentation Worker** — Technical writing, PDF/DOCX generation (Port 5002)
-- **Analysis Worker** — Logical reasoning, data analysis, image generation (Port 5003)
+From the repository root, build the shared worker image and start the default documentation service.
 
-## Prerequisites
+~~~sh
+docker compose --env-file backend/.env -f docker-compose.worker.yml build doc-worker
+docker compose --env-file backend/.env -f docker-compose.worker.yml up -d --wait
+~~~
 
-- **Python 3.10+**
-- **Node.js 18+**
-- **PostgreSQL** database (local or Aiven cloud)
-- **Ollama Desktop App** — [Download here](https://ollama.com/download) (must be running in background for cloud models)
-- **API Keys** (add to `backend/.env`):
-  - `GROQ_API_KEY` — [console.groq.com](https://console.groq.com) (primary LLM for master + worker fallback)
-  - `CEREBRAS_API_KEY` — [cerebras.ai](https://cerebras.ai) (master AI fallback)
-  - `OLLAMA_API_KEY` — [ollama.com](https://ollama.com) (primary LLM for workers — cloud models)
-  - `POLLINATIONS_API_KEY` — for image generation
-  - `NVIDIA_API_KEY` — optional NVIDIA fallback for coding
+To start all three, add `--profile all` before `up`. To start only one service, append its name after `--wait` once the image is built. Windows users can launch documentation with `start_worker.bat`. Set EVE_FRONTEND_URL in the shell to open the master's chat automatically.
 
-## How To Run
+## Python 3.11
 
-### Frontend
+Create and activate a virtual environment, then run the following commands from the repository root. Set EVE_WORKERS to one role or a comma-separated list.
 
-```bash
-cd frontend
-npm i
-npm run dev
-```
+~~~sh
+python -m pip install -r backend/requirements.txt
+python backend/start_system.py
+~~~
 
-### Backend
+## Recovery and testing
 
-```bash
-cd backend
-python -m venv venv
-```
+Keep the worker-receipts Docker volume or native backend/.receipts directory across restarts. Losing it removes duplicate protection. Workers reuse saved results and resume at safe checkpoints. If a provider's outcome is unknown, review the task before retrying. Cancellation cannot undo external side effects.
 
-Activate the virtual environment:
-
-```bash
-# Windows
-venv\Scripts\activate
-
-# Linux/Mac
-source venv/bin/activate
-```
-
-Install dependencies and start:
-
-```bash
-pip install -r requirements.txt
-uvicorn main:app --reload
-```
-
-## Using Docker:
-```bash
-   docker compose -f docker-compose.worker.yml build
-   docker compose -f docker-compose.worker.yml up -d
-   docker ps
-```
-
-
-
-
-### LAN Deployment (Multi-Device)
-
-To run the master/backend on one machine and access it from others on your network:
-
-1. **Backend Machine**: Find your local IPv4 address. Run the backend normally (`python start_system.py`). It binds to `0.0.0.0` automatically.
-2. **Frontend Machine (or other devices)**: Create a `.env` file in the `frontend/` directory and set the API URL to the backend machine's IP:
-   ```env
-   VITE_API_URL=http://<BACKEND_IP>:8000
-   ```
-3. Run the frontend (`npm run dev -- --host`) to allow external network access to the React app.
-
-### Ollama
-
-Make sure the **Ollama desktop app** is running in your system tray before starting the backend. The app proxies requests to cloud models — without it, workers fall back to Groq.
-
-## AI Model Stack
-
-| Worker | Primary (Ollama Cloud) | Fallback 1 (Groq) | Fallback 2 |
-|---|---|---|---|
-| Coding | `kimi-k2.5:cloud` | `llama-3.3-70b-versatile` | NVIDIA `kimi-k2-instruct` |
-| Documentation | `gemma3:27b-cloud` | `llama-3.3-70b-versatile` | — |
-| Analysis | `qwen3-next` | `llama-3.3-70b-versatile` | — |
-| **Master Router** | — | **`groq/compound`** | **Cerebras `gpt-oss-120b`** |
-
-## Key Features
-
-- ✅ Multi-worker task routing with AI-powered planning
-- ✅ Conversation memory with thread-level context tracking
-- ✅ **LAN Deployment Ready** — supports distributed processing across multiple machines on a Local Area Network.
-- ✅ **Multi-master failover** — standby master auto-promotes if active dies
-- ✅ **Smart master discovery** — backend auto-routes to the active master via DB
-- ✅ **Master AI fallback** — Groq → Cerebras cascade for routing & direct answers
-- ✅ **Frontend Kill Switch** — safely and instantly terminate the entire backend system directly from the UI.
-- ✅ PDF/DOCX document generation
-- ✅ Image generation (Pollinations API)
-- ✅ File upload and analysis
-- ✅ Response caching with intelligent invalidation
-- ✅ Worker hardware monitoring (CPU, RAM, temperature)
-- ✅ JWT cookie-based authentication
-- ✅ Persistent file storage (survives restarts)
-- ✅ Internal API key security between services
-
-## Technologies
-
-- **Backend**: Python, FastAPI, Uvicorn
-- **Frontend**: React, Vite, TailwindCSS
-- **Database**: PostgreSQL (Aiven Cloud)
-- **AI/LLM**: Ollama Cloud, Groq, Cerebras, NVIDIA, Pollinations
-- **Architecture**: Microservices, Master-Worker Pattern, Multi-Master Failover
-
----
-
-**Note**: This system is part of an ongoing research/development project. Features and architecture may change.
+Run `python -B -m unittest discover -s backend/tests -v` with test-only GROQ_API_KEY and INTERNAL_API_KEY values. Set EVE_TEST_PG_BIN to the PostgreSQL bin directory for the disposable crash test. Model responses are simulated. The [workflow](.github/workflows/ci.yml) also builds the companion frontend, checks browser recovery, starts the three Docker workers against a pinned merged master and checks cancellation after container recreation.

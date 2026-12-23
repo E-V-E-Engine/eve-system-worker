@@ -48,3 +48,13 @@ logs/
 
 # ── Test / debug scripts ──────────────────────────────────────────────────────
 backend/test_*.py
+
+# Private configuration, runtime state and build caches
+.env
+.env.*
+!.env.example
+backend/.receipts/
+frontend/.vite/
+.venv/
+*.log
+__pycache__/

@@ -23,7 +23,7 @@ class ContextManager:
     - Selects only RELEVANT previous messages
     - Filters noise, keeps what workers need
     """
-    
+
     def __init__(self, groq_api_key: str):
         self.client = Groq(api_key=groq_api_key) if groq_api_key else None
 
@@ -38,7 +38,7 @@ class ContextManager:
                 self.cerebras_client = OpenAI(api_key=_cbk, base_url="https://api.cerebras.ai/v1")
             except Exception:
                 pass
-    
+
     def analyze_context_needs(self, current_message: str, conversation_history: List[Dict],
                                summary_context: str = "") -> Dict:
         """
@@ -48,7 +48,7 @@ class ContextManager:
         3. What context should be sent to worker?
         summary_context: compressed text of older clusters (from ConversationSummariser)
         """
-        
+
         if not self.client or not conversation_history:
             return {
                 "is_continuation": False,
@@ -56,10 +56,10 @@ class ContextManager:
                 "context_summary": "",
                 "reasoning": "No AI or no history"
             }
-        
+
         # Build analysis prompt
         prompt = self._build_context_analysis_prompt(current_message, conversation_history, summary_context)
-        
+
         try:
             response = self.client.chat.completions.create(
                 model="llama-3.3-70b-versatile",
@@ -68,12 +68,12 @@ class ContextManager:
                 temperature=0.1,
                 response_format={"type": "json_object"}
             )
-            
+
             result = json.loads(response.choices[0].message.content)
-            
+
             # Extract relevant message indices
             relevant_indices = result.get("relevant_message_indices", [])
-            
+
             # Get the actual messages — cast to int in case the LLM returns string indices
             relevant_messages = []
             for idx in relevant_indices:
@@ -83,21 +83,21 @@ class ContextManager:
                     continue
                 if 0 <= idx < len(conversation_history):
                     relevant_messages.append(conversation_history[idx])
-            
+
             context_analysis = {
                 "is_continuation": result.get("is_continuation", False),
                 "relevant_messages": relevant_messages,
                 "context_summary": result.get("context_summary", ""),
                 "reasoning": result.get("reasoning", "AI analysis")
             }
-            
+
             print(f"\n🔍 Context Analysis:")
             print(f"   Continuation: {context_analysis['is_continuation']}")
             print(f"   Relevant messages: {len(relevant_messages)}/{len(conversation_history)}")
             print(f"   Summary: {context_analysis['context_summary'][:100]}...")
-            
+
             return context_analysis
-            
+
         except Exception as e:
             err_str = str(e)
             print(f"   ⚠️ Context analysis failed: {err_str[:100]}")
@@ -159,23 +159,23 @@ class ContextManager:
                 "context_summary": "Analysis unavailable - treating as new request",
                 "reasoning": "Error in AI analysis, defaulting to safe mode"
             }
-    
+
     def _build_context_analysis_prompt(self, current_message: str, history: List[Dict],
                                         summary_context: str = "") -> str:
         """Build prompt for AI to analyze context needs"""
-        
+
         # Inject summary of older clusters so AI can reason about the full thread
         summary_block = ""
         if summary_context and summary_context.strip():
             summary_block = f"\nEARLIER CONVERSATION (summarised — do NOT re-ask the user about these):\n{summary_context.strip()}\n"
-        
+
         # Format conversation history for AI
         history_text = ""
         for i, msg in enumerate(history[-6:]):  # Last 6 messages
             role = msg.get('role', 'unknown')
             content = msg.get('content', '')[:120]  # Truncate to 120 chars
             history_text += f"\n[{i}] {role.upper()}: {content}"
-        
+
         prompt = f"""Decide if the current message continues the previous conversation or is a new unrelated topic.
 
 CURRENT MESSAGE: "{current_message}"
@@ -188,25 +188,25 @@ RULES:
 
 Respond with JSON only:
 {{"is_continuation": true/false, "relevant_message_indices": [0,1], "context_summary": "one sentence why", "reasoning": "brief"}}"""
-        
+
         return prompt
-    
-    def build_context_for_worker(self, current_message: str, relevant_messages: List[Dict], 
+
+    def build_context_for_worker(self, current_message: str, relevant_messages: List[Dict],
                                   file_context: str = "") -> str:
         """
         Build context string to send to worker
         Includes only relevant previous messages
         """
-        
+
         if not relevant_messages and not file_context:
             return ""
-        
+
         context_parts = []
-        
+
         # Add file context if exists
         if file_context:
             context_parts.append(f"📎 FILES PROVIDED:\n{file_context}")
-        
+
         # Add relevant conversation context
         if relevant_messages:
             context_parts.append("\n💬 RELEVANT CONVERSATION CONTEXT:")
@@ -215,14 +215,14 @@ Respond with JSON only:
                 content = msg.get('content', '')
                 context_parts.append(f"\n{role.upper()}: {content}")
             context_parts.append(f"\n{'─'*60}")
-        
+
         # NOTE: Do NOT append current_message here — WorkerExecutor.execute() appends
         # it as `message` separately so workers receive the focused sub-prompt, not the
         # global original query.
-        
+
         return "\n".join(context_parts)
-    
-    def get_smart_context(self, current_message: str, conversation_history: List[Dict], 
+
+    def get_smart_context(self, current_message: str, conversation_history: List[Dict],
                          file_context: str = "", summary_context: str = "") -> tuple[str, Dict]:
         """
         Main method: Analyze context needs and build smart context for worker.
@@ -232,10 +232,10 @@ Respond with JSON only:
         Returns:
             (context_string, analysis_info)
         """
-        
+
         # Analyze what context is needed — AI sees the summary as background
         analysis = self.analyze_context_needs(current_message, conversation_history, summary_context)
-        
+
         # Build context string with only relevant messages
         # file_context already contains summary + raw files (effective_file_context)
         context_string = self.build_context_for_worker(
@@ -243,7 +243,7 @@ Respond with JSON only:
             analysis["relevant_messages"],
             file_context
         )
-        
+
         return context_string, analysis
 
 
@@ -272,10 +272,10 @@ class ConversationMemory:
 
     def __init__(self, groq_api_key: str):
         self.client = Groq(api_key=groq_api_key) if groq_api_key else None
-        
+
         # Backup Groq Key2 — activated on rate-limit before Cerebras
         self.backup_client = Groq(api_key=GROQ_API_KEY_2) if GROQ_API_KEY_2 else None
-        
+
         self.cerebras_client = None
         self.cerebras_model = "llama3.1-8b"
         _cbk = CEREBRAS_API_KEY

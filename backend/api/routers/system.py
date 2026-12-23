@@ -1,4 +1,5 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from api.deps import require_admin
 import os
 import signal
 import sys
@@ -6,7 +7,7 @@ import psutil
 
 router = APIRouter(prefix="/api/system", tags=["System"])
 
-@router.post("/kill")
+@router.post("/kill", dependencies=[Depends(require_admin)])
 async def kill_system():
     """
     Kill the entire backend system instantly (FastAPI server + all workers).

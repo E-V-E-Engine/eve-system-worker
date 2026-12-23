@@ -36,7 +36,7 @@ def _prepare_db_config() -> dict:
 
 def _get_pool() -> ThreadedConnectionPool:
     """Return the global connection pool, creating it on first call.
-    
+
     Pool sizing: maxconn=3 per process.
     With FastAPI(8000) + master(8001) + 3 workers = 5 processes max:
       5 × 3 = 15 connections — safely under Aiven free-tier's 25-connection limit.
@@ -323,18 +323,7 @@ def init_database():
         """)
         print("   ✓ performance_metrics")
 
-        # 10. System_Logs — standalone, NOT linked to auth_logs.
-        # Auto-repair: drop and recreate if old broken FK schema detected.
-        cursor.execute("""
-        SELECT column_default
-        FROM information_schema.columns
-        WHERE table_name = 'system_logs' AND column_name = 'log_id'
-        """)
-        row = cursor.fetchone()
-        if row is not None and (row['column_default'] is None or 'nextval' not in str(row['column_default'])):
-            print("   ⚠️  system_logs has broken FK schema — dropping and recreating...")
-            cursor.execute("DROP TABLE IF EXISTS system_logs CASCADE")
-
+        # Preserve existing logs. Legacy schema repairs belong in explicit migrations.
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS system_logs (
             log_id     SERIAL PRIMARY KEY,
@@ -384,7 +373,7 @@ def init_database():
             timestamp       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """)
-        
+
         # Migration: add file_data column to existing messages tables
         cursor.execute("""
         SELECT 1 FROM information_schema.columns
@@ -393,7 +382,7 @@ def init_database():
         if not cursor.fetchone():
             cursor.execute("ALTER TABLE messages ADD COLUMN file_data TEXT")
             print("   ↳ migrated messages.file_data")
-            
+
         print("   ✓ messages")
 
         # 13. Master_States (multi-master failover)
@@ -417,6 +406,8 @@ def init_database():
         ON CONFLICT (agent_name) DO NOTHING
         """)
         print("   ✓ Master Controller registered")
+        from core.jobs import install
+        install(cursor)
 
         conn.commit()
 
@@ -522,6 +513,7 @@ def register_agent(
         VALUES (%s, %s, 'idle', %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
         ON CONFLICT (agent_name)
         DO UPDATE SET
+            host = EXCLUDED.host, port = EXCLUDED.port, capability = EXCLUDED.capability,
             last_heartbeat = CURRENT_TIMESTAMP,
             status = 'idle',
             cpu_usage = EXCLUDED.cpu_usage,
@@ -542,7 +534,7 @@ def register_agent(
         conn.close()
 
 
-def update_agent_heartbeat(agent_name: str, status: str = 'idle', hardware_stats: Dict = None):
+def update_agent_heartbeat(agent_name: str, status: str = 'idle', hardware_stats: Dict = None) -> bool:
     """Update agent heartbeat and hardware stats"""
     conn = get_connection()
     cursor = conn.cursor()
@@ -563,7 +555,9 @@ def update_agent_heartbeat(agent_name: str, status: str = 'idle', hardware_stats
             hw.get('temperature', 0.0),
             agent_name
         ))
+        updated = cursor.rowcount == 1
         conn.commit()
+        return updated
     finally:
         cursor.close()
         conn.close()
@@ -640,13 +634,21 @@ def create_task(user_id: int, task_desc: str, task_type: str = 'general', priori
         conn.close()
 
 
-def assign_task_to_agent(task_id: int, agent_id: int, order: int = 1):
+def assign_task_to_agent(task_id: int, agent_id: int, order: int = 1, *, journal=None):
     """Assign task to agent"""
     conn = get_connection()
     cursor = conn.cursor()
     try:
+        if journal:
+            from core.jobs import dispatched
+            dispatched(cursor, *journal)
         cursor.execute(
-            "INSERT INTO task_assignments (task_id, agent_id, assignment_order) VALUES (%s, %s, %s)",
+            """INSERT INTO task_assignments (task_id, agent_id, assignment_order)
+               VALUES (%s, %s, %s)
+               ON CONFLICT (task_id) DO UPDATE
+               SET agent_id = EXCLUDED.agent_id,
+                   assignment_order = EXCLUDED.assignment_order,
+                   assigned_at = CURRENT_TIMESTAMP""",
             (task_id, agent_id, order)
         )
         cursor.execute("UPDATE ai_agents SET status = 'busy' WHERE agent_id = %s", (agent_id,))
@@ -666,21 +668,28 @@ def store_execution_result(
     output_data: str,
     success: bool = True,
     execution_time: float = 0.0,
-    error_message: str = None
+    error_message: str = None,
+    *,
+    finalize: bool = True,
+    journal=None,
 ):
     """Store task execution result"""
     conn = get_connection()
     cursor = conn.cursor()
     try:
+        if journal:
+            from core.jobs import checkpoint
+            checkpoint(cursor, *journal)
         cursor.execute("""
         INSERT INTO execution_results (task_id, agent_id, output_data, success, error_message, execution_time)
         VALUES (%s, %s, %s, %s, %s, %s)
         """, (task_id, agent_id, output_data, success, error_message, execution_time))
 
-        status = 'completed' if success else 'failed'
+        status = ('completed' if success else 'failed') if finalize else 'pending'
         cursor.execute(
-            "UPDATE user_tasks SET task_status = %s, updated_at = CURRENT_TIMESTAMP WHERE task_id = %s",
-            (status, task_id)
+            """UPDATE user_tasks SET task_status = %s, updated_at = CURRENT_TIMESTAMP,
+               retry_count = retry_count + %s WHERE task_id = %s""",
+            (status, int(not finalize), task_id)
         )
 
         if success:
@@ -719,6 +728,20 @@ def store_execution_result(
 # =============================================================================
 # CONTEXT MANAGEMENT
 # =============================================================================
+
+def set_task_status(task_id: int, status: str):
+    conn = get_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """UPDATE user_tasks SET task_status = %s, updated_at = CURRENT_TIMESTAMP
+                   WHERE task_id = %s AND task_status IN ('pending', 'assigned')""",
+                (status, task_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
 
 def store_context(task_id: int, context_data: str, context_type: str = 'conversation'):
     """Store context data for task"""
@@ -871,7 +894,7 @@ def get_last_n_messages(conversation_id: str, n: int = 10) -> List[Dict]:
         conn.close()
 
 
-def create_or_get_conversation(conversation_id: str, user_id: int = 1) -> str:
+def create_or_get_conversation(conversation_id: str, user_id: int = 1) -> Optional[str]:
     """Create a new conversation or get existing one. Returns conversation_id."""
     if not conversation_id:
         import uuid as _uuid
@@ -884,15 +907,15 @@ def create_or_get_conversation(conversation_id: str, user_id: int = 1) -> str:
         VALUES (%s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, TRUE)
         ON CONFLICT (conversation_id)
         DO UPDATE SET last_updated = CURRENT_TIMESTAMP, is_active = TRUE
+        WHERE conversations.user_id = EXCLUDED.user_id
         RETURNING conversation_id
         """, (conversation_id, user_id))
         result = cursor.fetchone()
         conn.commit()
-        return result['conversation_id']
-    except Exception as e:
+        return result['conversation_id'] if result else None
+    except Exception:
         conn.rollback()
-        print(f"⚠️ create_or_get_conversation error: {e}")
-        return conversation_id
+        raise
     finally:
         cursor.close()
         conn.close()
@@ -1066,7 +1089,7 @@ def get_active_master() -> Optional[Dict]:
     try:
         cursor.execute("""
         SELECT master_id, host, port, status, is_active,
-               last_heartbeat::text AS last_heartbeat
+               (last_heartbeat::timestamptz AT TIME ZONE 'UTC')::text AS last_heartbeat
         FROM master_states
         WHERE is_active = TRUE
         LIMIT 1
@@ -1092,7 +1115,7 @@ def get_all_masters() -> List[Dict]:
     try:
         cursor.execute("""
         SELECT master_id, host, port, status, is_active,
-               last_heartbeat::text AS last_heartbeat
+               (last_heartbeat::timestamptz AT TIME ZONE 'UTC')::text AS last_heartbeat
         FROM master_states
         ORDER BY master_id ASC
         """)

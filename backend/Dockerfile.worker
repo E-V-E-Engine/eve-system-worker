@@ -1,20 +1,23 @@
-# Use official Python image
 FROM python:3.11-slim
 
-# Set working directory inside container
 WORKDIR /app
 
-# Copy requirements first (better caching)
-COPY requirements.txt .
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    libpq-dev \
+    gcc \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install dependencies
+# Copy requirements and install
+COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy entire backend code
+# Copy the backend code
 COPY . .
 
-# Default command (will be overridden by env if needed)
-CMD ["python", "workers/doc_worker.py"]
+# Set Python path so imports work correctly
+ENV PYTHONPATH=/app
 
-#docker compose -f docker-compose.worker.yml up -d
-#docker ps
+# Default command (can be overridden by docker-compose)
+CMD ["python", "workers/doc_worker.py"]

@@ -1,3 +1,4 @@
+import { API_BASE } from "../../api/client";
 ﻿import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import {
   Activity,
@@ -156,8 +157,7 @@ const AgentTerminal = ({ agentName, nodeId, showTaskExecution = true }) => {
 
   const fetchWorkerStatus = useCallback(async () => {
     try {
-      const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
-      const res = await fetch(`${API_BASE}/api/logs/worker-status`);
+      const res = await fetch(`${API_BASE}/api/logs/worker-status`, { credentials: "include" });
       if (res.ok) {
         const data = await res.json();
         setWorkerStatus(data);
@@ -172,9 +172,8 @@ const AgentTerminal = ({ agentName, nodeId, showTaskExecution = true }) => {
     setSseStatus("connecting");
     setLogs([]);
 
-    const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
     const url = `${API_BASE}/api/logs/stream?agent=${encodeURIComponent(agentTag)}&limit=500`;
-    const source = new EventSource(url);
+    const source = new EventSource(url, { withCredentials: true });
 
     source.onopen = () => setSseStatus("connected");
     source.onerror = () => setSseStatus("error");

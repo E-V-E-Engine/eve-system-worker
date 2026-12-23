@@ -1,3 +1,4 @@
+import { API_BASE } from "../../api/client";
 // components/Navbar/Navbar.jsx
 import "./navbar.css";
 import React, { useState, useEffect, useRef } from "react";
@@ -54,9 +55,9 @@ export default function Navbar() {
     if (!confirm) return;
 
     try {
-      const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
       const response = await fetch(`${API_BASE}/api/system/kill`, {
         method: "POST",
+        credentials: "include",
       });
       if (response.ok) {
         alert("System shutdown command sent. Backend is now offline.");
@@ -81,7 +82,6 @@ export default function Navbar() {
 
   const AvatarBadge = ({ size = 28 }) => {
     const [imgError, setImgError] = useState(false);
-    const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
     const resolveUrl = (url) => {
       if (!url) return null;
       if (url.startsWith("http")) return url;

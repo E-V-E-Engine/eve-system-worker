@@ -4,10 +4,11 @@ Specializes in: Programming, debugging, code generation, algorithms
 Can read and process uploaded code files, documents, etc!
 """
 
-from dotenv import load_dotenv, find_dotenv
-load_dotenv(find_dotenv())
-
+from vision_request import describe_images
 import os
+from dotenv import load_dotenv
+load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
+
 import sys
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -15,9 +16,8 @@ if hasattr(sys.stdout, 'reconfigure'):
 import time
 import requests
 import base64
-from worker_base import BaseWorker
+from prepared_worker import PreparedWorker
 
-from document_parser import process_uploaded_files  # Import our new parser!
 from openai import OpenAI
 
 
@@ -36,30 +36,13 @@ IMAGE_KEYWORDS = [
     "generate photo", "make photo"
 ]
 
-class CodingWorker(BaseWorker):
+class CodingWorker(PreparedWorker):
     def __init__(self):
         super().__init__(
             worker_id="Worker-Coding",
             specialization="coding",
             port=5001
         )
-        # Ollama Cloud (kimi-k2.5:cloud) primary, Groq fallback, NVIDIA fallback
-        self.ollama_api_key = os.getenv("OLLAMA_API_KEY")
-        self.ollama_model = "kimi-k2.5:cloud"
-        self.ollama_client = None
-        try:
-            from ollama import Client as _OllamaClient
-            if self.ollama_api_key:
-                self.ollama_client = _OllamaClient(timeout=180)
-                print(f"✅ Ollama Cloud API ready (model: {self.ollama_model})")
-                print(f"   🔑 OLLAMA_API_KEY configured")
-            else:
-                print("⚠️  No OLLAMA_API_KEY found. Ollama Cloud disabled.")
-        except ImportError:
-            print("⚠️  Ollama Python package not installed. Run: pip install ollama")
-        except Exception as e:
-            print(f"⚠️  Ollama Cloud init failed: {e}")
-
         api_key = os.getenv("GROQ_API_KEY")
         if not api_key:
             print("❌ No GROQ_API_KEY found! Coding worker will not function.")
@@ -94,33 +77,14 @@ class CodingWorker(BaseWorker):
         generation_phrases = [
             "generate image", "create image", "generate a image", "create a image",
             "generate an image", "create an image", "make an image", "make a image",
-            "draw a", "draw an", "generate img", "create img", "generate pic",
-            "create pic", "generate photo", "create photo", "draw me",
-            "flowchart", "diagram", "chart", "visualize", "sketch", "render",
-            "generate diagram", "create diagram", "generate flowchart", "create flowchart",
-            "make diagram", "make flowchart", "draw diagram", "draw flowchart"
+            "generate img", "create img", "generate pic",
+            "create pic", "generate photo", "create photo"
         ]
         return any(phrase in prompt_lower for phrase in generation_phrases)
     
-    async def execute_task(self, prompt: str, files: list = None):
-        """Execute task - routes to coding or image generation"""
-        
-        # Process uploaded files with proper parsing
-        file_content = ""
-        if files:
-            print(f"\n📎 Received {len(files)} file(s) - parsing...")
-            file_content = process_uploaded_files(files)  # Use the new parser!
-        
-        if self.is_image_task(prompt):
-            return await self.generate_image(prompt)
-        else:
-            # Add file content to prompt if available
-            full_prompt = prompt
-            if file_content:
-                full_prompt = f"{prompt}\n\n{file_content}"
-            
-            return await self.execute_coding_task(full_prompt, files=files)
-    
+    async def generate_answer(self, prompt, files):
+        return await self.execute_coding_task(prompt, files=files)
+
     async def generate_image(self, prompt: str):
         """Generate image using Pollinations API (instant, free)"""
         print(f"\n{'='*60}")
@@ -212,50 +176,15 @@ FORMAT:
 """
         full_prompt = f"{system_instruction}\n\nUSER REQUEST:\n{prompt}"
 
-        # Use Ollama Cloud (kimi-k2.5:cloud) as primary, Groq as first fallback, NVIDIA as second fallback
-        # 1. Try Ollama Cloud
-        if self.ollama_client:
-            try:
-                images_b64 = []
-                if files:
-                    for f in files:
-                        if f.get('mime_type', '').startswith('image/'):
-                            images_b64.append(f.get('content'))
-                
-                message_payload = {"role": "user", "content": full_prompt}
-                if images_b64:
-                    message_payload["images"] = images_b64
-                    
-                response = self.ollama_client.chat(
-                    model=self.ollama_model,
-                    messages=[message_payload]
-                )
-                result = response.message.content
-                execution_time = time.time() - start_time
-                print(f"✅ Coding task completed with Ollama Cloud in {execution_time:.2f}s")
-                ret = {
-                    "result": result,
-                    "success": True,
-                    "execution_time": execution_time,
-                    "task_type": "coding"
-                }
-                if images_b64:
-                    # Send a brief image description back so the master validator knows what was in the image
-                    first_line = result.strip().split('\n')[0][:200]
-                    ret["image_description"] = first_line
-                return ret
-            except Exception as ollama_error:
-                print(f"❌ Ollama Cloud failed: {ollama_error}\nTrying Groq fallback...")
+        try:
+            vision = describe_images(self.client, full_prompt, files)
+        except Exception as exc:
+            return {"success": False, "result": str(exc), "task_type": self.specialization}
+        if vision:
+            return {"success": True, "result": vision, "task_type": self.specialization,
+                    "image_description": vision.strip().splitlines()[0][:200],
+                    "execution_time": time.time() - start_time}
 
-        # If image files were attached but Ollama failed, don't send to text-only models
-        has_images = bool(files and any(f.get('mime_type', '').startswith('image/') for f in files))
-        if has_images:
-            return {
-                "result": "⚠️ Vision model is currently busy. Please try again in a moment — your image will be analyzed by the AI vision model.",
-                "success": False,
-                "execution_time": time.time() - start_time,
-                "task_type": "coding"
-            }
         # 2. Try Groq
         try:
             response = self.client.chat.completions.create(

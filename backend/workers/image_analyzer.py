@@ -13,18 +13,6 @@ import google.generativeai as genai
 
 
 
-# Use Ollama Cloud Llava 34B as primary, Gemini as fallback
-_ollama_model = "llava:34b-cloud"
-_ollama_api_key = os.getenv("OLLAMA_API_KEY")
-_ollama_chat = None
-try:
-    import ollama
-    _ollama_chat = ollama.chat
-    print(f"✅ Ollama Cloud API initialized (model: {_ollama_model})")
-    print(f"   ⚡ Using Ollama Llava 34B as primary for vision tasks")
-except Exception as e:
-    print(f"⚠️ Ollama Cloud init failed: {e}")
-
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
